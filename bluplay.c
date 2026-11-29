@@ -1181,6 +1181,7 @@ static int reindex_start(void) {
 #define A_DIM 8
 #define A_NP (250 << 8)       /* bits 8+: 256-colour background, black text (now-playing lines: light grey) */
 #define A_PLAYED (244 << 8)   /* progress bar, played part: darker grey */
+#define A_QR (231 << 8)       /* QR: black modules (cube colour 16) on white (231) */
 #define K_NONE (-1)
 #define K_IGN (-2)
 #define K_UP 0x110001
@@ -1303,6 +1304,7 @@ static Queue Q; static char qpid[32]; static int qpid_valid;
 static char msg[400]; static double msgt;
 static double qretry;
 static const char *foot_override; static int foot_attr;
+static int qr_show;   /* login screen: draw the cached sign-in QR under the URL when it fits */
 static int noui;
 
 static void say(const char *fmt, ...) { va_list ap; va_start(ap, fmt); vsnprintf(msg, sizeof msg, fmt, ap); va_end(ap); msgt = wall(); }
@@ -1460,6 +1462,308 @@ static void term_size(void) {
     if (ioctl(1, TIOCGWINSZ, &ws) == 0 && ws.ws_row > 0 && ws.ws_col > 0) { H = ws.ws_row; W = ws.ws_col; }
     if (H > MAXH) H = MAXH;
 }
+
+/* QR Code, ISO/IEC 18004: byte mode, EC level L, versions 1..10 (271 bytes).
+   Reed-Solomon, interleave, format/version, alignment and all 8 masks. The mask
+   is the lowest penalty; ties keep the lowest index. Penalty is scored before
+   format and version bits exist (those modules stay light), and N3/N4 follow
+   segno, as does one 0x00 pad byte after the terminator when it fits. Both
+   still scan; the matrix then matches segno for the same text. */
+#define QR_MAX 57
+static uint8_t qr_mod[QR_MAX * QR_MAX];
+static int qr_n;
+static char qr_key[400];
+static const uint8_t qr_ec[11] = {0, 7, 10, 15, 20, 26, 18, 20, 24, 30, 18};
+static const uint8_t qr_nb[11] = {0, 1, 1, 1, 1, 1, 2, 2, 2, 2, 4};
+
+static int qr_mul(unsigned x, unsigned y) {   /* GF(256), poly 0x11D */
+    unsigned z = 0;
+    for (int i = 7; i >= 0; i--) {
+        z = ((z << 1) ^ ((z >> 7) * 0x11Du)) & 255u;
+        z ^= ((y >> i) & 1u) * x;
+    }
+    return (int)z;
+}
+static int qr_raw(int ver) {
+    int r = (16 * ver + 128) * ver + 64;
+    if (ver >= 2) {
+        int a = ver / 7 + 2;
+        r -= (25 * a - 10) * a - 55;
+        if (ver >= 7) r -= 36;
+    }
+    return r;
+}
+static int qr_pick(int nbyte) {
+    for (int ver = 1; ver <= 10; ver++) {
+        int dc = qr_raw(ver) / 8 - qr_ec[ver] * qr_nb[ver];
+        int need = 4 + (ver < 10 ? 8 : 16) + nbyte * 8;
+        if (need <= dc * 8) return ver;
+    }
+    return 0;
+}
+static unsigned qr_bch(unsigned data, int nb, unsigned poly) {
+    unsigned rem = data;
+    for (int i = 0; i < nb; i++) rem = (rem << 1) ^ ((rem >> (nb - 1)) * poly);
+    return (data << nb) | rem;
+}
+static void qr_divisor(int ec, uint8_t *d) {
+    memset(d, 0, (size_t)ec); d[ec - 1] = 1;
+    int root = 1;
+    for (int i = 0; i < ec; i++) {
+        for (int j = 0; j < ec; j++) {
+            d[j] = (uint8_t)qr_mul(d[j], (unsigned)root);
+            if (j + 1 < ec) d[j] ^= d[j + 1];
+        }
+        root = qr_mul((unsigned)root, 2);
+    }
+}
+static void qr_rs(const uint8_t *data, int nd, const uint8_t *div, int ec, uint8_t *out) {
+    memset(out, 0, (size_t)ec);
+    for (int i = 0; i < nd; i++) {
+        int f = data[i] ^ out[0];
+        memmove(out, out + 1, (size_t)(ec - 1)); out[ec - 1] = 0;
+        for (int j = 0; j < ec; j++) out[j] ^= (uint8_t)qr_mul(div[j], (unsigned)f);
+    }
+}
+static void qr_put(uint8_t *bits, int *nb, int val, int nbit) {
+    for (int i = nbit - 1; i >= 0; i--) bits[(*nb)++] = (uint8_t)((val >> i) & 1);
+}
+static void qr_set(uint8_t *fun, int side, int x, int y, int dark) {
+    if ((unsigned)x >= (unsigned)side || (unsigned)y >= (unsigned)side) return;
+    qr_mod[y * side + x] = (uint8_t)(dark ? 1 : 0);
+    fun[y * side + x] = 1;
+}
+static int qr_hit(int msk, int x, int y) {
+    int p = x * y;
+    switch (msk) {
+    case 0: return ((x + y) & 1) == 0;
+    case 1: return (y & 1) == 0;
+    case 2: return x % 3 == 0;
+    case 3: return (x + y) % 3 == 0;
+    case 4: return ((x / 3 + y / 2) & 1) == 0;
+    case 5: return p % 2 + p % 3 == 0;
+    case 6: return ((p % 2 + p % 3) & 1) == 0;
+    default: return (((x + y) & 1) + p % 3) % 2 == 0;
+    }
+}
+static int qr_n3(const uint8_t *seq, int n) {   /* 1011101 with 4 light modules before or after */
+    static const uint8_t pat[7] = {1, 0, 1, 1, 1, 0, 1};
+    int count = 0, idx = 0;
+    while (idx <= n - 7) {
+        int found = -1;
+        for (int i = idx; i <= n - 7; i++) {
+            int k = 0; for (; k < 7; k++) if (seq[i + k] != pat[k]) break;
+            if (k == 7) { found = i; break; }
+        }
+        if (found < 0) break;
+        int off = found + 7, light = found == 0 || found == n - 7, any = 0;
+        if (!light) {
+            int b0 = found - 4 > 0 ? found - 4 : 0;
+            for (int i = b0; i < found; i++) any |= seq[i];
+            if (!any) light = 1;
+        }
+        if (!light) {
+            any = 0; int e = off + 4 < n ? off + 4 : n;
+            for (int i = off; i < e; i++) any |= seq[i];
+            if (!any) light = 1;
+        }
+        if (light) count += 40; else off = found + 4;
+        idx = off;
+    }
+    return count;
+}
+static int qr_penalty(int side) {
+    int p = 0, dark = 0;
+    uint8_t seq[QR_MAX];
+    for (int y = 0; y < side; y++) {
+        int run = 0, prev = -1;
+        for (int x = 0; x < side; x++) {
+            int bit = qr_mod[y * side + x];
+            dark += bit; seq[x] = (uint8_t)bit;
+            if (bit == prev) run++;
+            else { if (run >= 5) p += run - 2; run = 1; prev = bit; }
+        }
+        if (run >= 5) p += run - 2;
+        p += qr_n3(seq, side);
+    }
+    for (int x = 0; x < side; x++) {
+        int run = 0, prev = -1;
+        for (int y = 0; y < side; y++) {
+            int bit = qr_mod[y * side + x];
+            seq[y] = (uint8_t)bit;
+            if (bit == prev) run++;
+            else { if (run >= 5) p += run - 2; run = 1; prev = bit; }
+        }
+        if (run >= 5) p += run - 2;
+        p += qr_n3(seq, side);
+    }
+    for (int y = 0; y < side - 1; y++) for (int x = 0; x < side - 1; x++) {
+        int v = qr_mod[y * side + x];
+        if (v == qr_mod[y * side + x + 1] && v == qr_mod[(y + 1) * side + x] && v == qr_mod[(y + 1) * side + x + 1]) p += 3;
+    }
+    {   /* floor(|dark*100/area - 50| / 5) * 10; exact for these sizes */
+        long area = (long)side * side, ad = (long)dark * 100 - 50 * area;
+        if (ad < 0) ad = -ad;
+        p += 10 * (int)(ad / (area * 5));
+    }
+    return p;
+}
+static void qr_format(uint8_t *fun, int side, int msk, int ink) {
+    unsigned bits = ink ? qr_bch((1u << 3) | (unsigned)msk, 10, 0x537u) ^ 0x5412u : 0;
+    for (int i = 0; i < 15; i++) {
+        int dark = ink ? (int)((bits >> i) & 1u) : 0;
+        if (i < 6) qr_set(fun, side, 8, i, dark);
+        else if (i < 8) qr_set(fun, side, 8, i + 1, dark);
+        else if (i == 8) qr_set(fun, side, 7, 8, dark);
+        else qr_set(fun, side, 14 - i, 8, dark);
+        if (i < 8) qr_set(fun, side, side - 1 - i, 8, dark);
+        else qr_set(fun, side, 8, side - 15 + i, dark);
+    }
+    qr_set(fun, side, 8, side - 8, ink ? 1 : 0);
+}
+static void qr_version(uint8_t *fun, int side, int ver, int ink) {
+    if (ver < 7) return;
+    unsigned bits = ink ? qr_bch((unsigned)ver, 12, 0x1F25u) : 0;
+    for (int i = 0; i < 18; i++) {
+        int a = side - 11 + i % 3, b = i / 3, bit = ink ? (int)((bits >> i) & 1u) : 0;
+        qr_set(fun, side, a, b, bit);
+        qr_set(fun, side, b, a, bit);
+    }
+}
+static int qr_build(const uint8_t *src, int nbyte) {
+    int ver = qr_pick(nbyte);
+    if (!ver) return 0;
+    int side = 17 + 4 * ver, dc = qr_raw(ver) / 8 - qr_ec[ver] * qr_nb[ver];
+    static uint8_t fun[QR_MAX * QR_MAX], bits[2400], data[280], cw[360], div[32], ecc[32], blk[4][200];
+    memset(qr_mod, 0, sizeof qr_mod); memset(fun, 0, sizeof fun);
+    for (int i = 0; i < side; i++) { qr_set(fun, side, 6, i, i % 2 == 0); qr_set(fun, side, i, 6, i % 2 == 0); }
+    for (int f = 0; f < 3; f++) {
+        int cx = f == 1 ? side - 4 : 3, cy = f == 2 ? side - 4 : 3;
+        for (int dy = -4; dy <= 4; dy++) for (int dx = -4; dx <= 4; dx++) {
+            int d = abs(dx) > abs(dy) ? abs(dx) : abs(dy);
+            qr_set(fun, side, cx + dx, cy + dy, d != 2 && d != 4);
+        }
+    }
+    if (ver > 1) {
+        int na = ver / 7 + 2, step = (ver * 8 + na * 3 + 5) / (na * 4 - 4) * 2, pos[8];
+        pos[0] = 6;
+        for (int i = 0; i < na - 1; i++) pos[i + 1] = side - 7 - (na - 2 - i) * step;
+        for (int i = 0; i < na; i++) for (int j = 0; j < na; j++) {
+            if ((i == 0 && j == 0) || (i == 0 && j == na - 1) || (i == na - 1 && j == 0)) continue;
+            for (int dy = -2; dy <= 2; dy++) for (int dx = -2; dx <= 2; dx++) {
+                int d = abs(dx) > abs(dy) ? abs(dx) : abs(dy);
+                qr_set(fun, side, pos[i] + dx, pos[j] + dy, d != 1);
+            }
+        }
+    }
+    qr_format(fun, side, 0, 0);
+    qr_version(fun, side, ver, 0);
+    int nb = 0;
+    qr_put(bits, &nb, 0x4, 4);
+    qr_put(bits, &nb, nbyte, ver < 10 ? 8 : 16);
+    for (int i = 0; i < nbyte; i++) qr_put(bits, &nb, src[i], 8);
+    { int term = 4; if (term > dc * 8 - nb) term = dc * 8 - nb; qr_put(bits, &nb, 0, term); }
+    while (nb % 8) bits[nb++] = 0;
+    if (nb + 8 <= dc * 8) qr_put(bits, &nb, 0, 8);   /* segno inserts this 0x00 once the stream is aligned */
+    for (int pad = 0xEC; nb < dc * 8; pad ^= 0xEC ^ 0x11) qr_put(bits, &nb, pad, 8);
+    for (int i = 0; i < dc; i++) {
+        int x = 0; for (int b = 0; b < 8; b++) x = (x << 1) | bits[i * 8 + b];
+        data[i] = (uint8_t)x;
+    }
+    int ec = qr_ec[ver], nblk = qr_nb[ver], rw = qr_raw(ver) / 8;
+    int nshort = nblk - rw % nblk, shortlen = rw / nblk, dshort = shortlen - ec, at = 0;
+    qr_divisor(ec, div);
+    for (int b = 0; b < nblk; b++) {
+        int dl = dshort + (b < nshort ? 0 : 1);
+        qr_rs(data + at, dl, div, ec, ecc);
+        memcpy(blk[b], data + at, (size_t)dl);
+        if (b < nshort) blk[b][dl++] = 0;
+        memcpy(blk[b] + dl, ecc, (size_t)ec);
+        at += dshort + (b < nshort ? 0 : 1);
+    }
+    int ncw = 0, span = dshort + 1 + ec;
+    for (int i = 0; i < span; i++) for (int b = 0; b < nblk; b++)
+        if (i != dshort || b >= nshort) cw[ncw++] = blk[b][i];
+    int bit = 0;
+    for (int r0 = side - 1; r0 > 0; r0 -= 2) {
+        int right = r0 > 6 ? r0 : r0 - 1, up = ((right + 1) & 2) == 0;
+        for (int vert = 0; vert < side; vert++) for (int j = 0; j < 2; j++) {
+            int x = right - j, y = up ? side - 1 - vert : vert, ix = y * side + x;
+            if (!fun[ix] && bit < ncw * 8) {
+                qr_mod[ix] = (uint8_t)((cw[bit >> 3] >> (7 - (bit & 7))) & 1);
+                bit++;
+            }
+        }
+    }
+    int best = 0, bestp = 1000000000;
+    for (int msk = 0; msk < 8; msk++) {
+        for (int y = 0; y < side; y++) for (int x = 0; x < side; x++)
+            if (!fun[y * side + x] && qr_hit(msk, x, y)) qr_mod[y * side + x] ^= 1;
+        int p = qr_penalty(side);
+        if (p < bestp) { best = msk; bestp = p; }
+        for (int y = 0; y < side; y++) for (int x = 0; x < side; x++)
+            if (!fun[y * side + x] && qr_hit(msk, x, y)) qr_mod[y * side + x] ^= 1;
+    }
+    for (int y = 0; y < side; y++) for (int x = 0; x < side; x++)
+        if (!fun[y * side + x] && qr_hit(best, x, y)) qr_mod[y * side + x] ^= 1;
+    qr_format(fun, side, best, 1);
+    qr_version(fun, side, ver, 1);
+    qr_n = side;
+    return 1;
+}
+static int qr_prepare(const char *text) {
+    if (qr_n && !strcmp(qr_key, text)) return 1;
+    qr_n = 0; qr_key[0] = 0;
+    int len = (int)strlen(text);
+    if (len > 271 || !qr_build((const uint8_t *)text, len)) return 0;
+    cpy(qr_key, sizeof qr_key, text);
+    return 1;
+}
+static int qr_at(int x, int y) {
+    int mx = x - 4, my = y - 4;
+    if ((unsigned)mx >= (unsigned)qr_n || (unsigned)my >= (unsigned)qr_n) return 0;
+    return qr_mod[my * qr_n + mx];
+}
+static void qr_glyphs(char *dst, int row) {   /* two modules per cell: upper, lower */
+    static const char *g[4] = {" ", "\xE2\x96\x84", "\xE2\x96\x80", "\xE2\x96\x88"};
+    int side = qr_n + 8; char *p = dst;
+    for (int x = 0; x < side; x++) {
+        int k = (qr_at(x, row * 2) << 1) | qr_at(x, row * 2 + 1);
+        if (k == 0) *p++ = ' ';
+        else { memcpy(p, g[k], 3); p += 3; }
+    }
+    *p = 0;
+}
+static void qr_print(void) {
+    int lines = (qr_n + 8 + 1) / 2; char cell[256];
+    for (int r = 0; r < lines; r++) {
+        qr_glyphs(cell, r);
+        fputs("\033[38;5;16;48;5;231m", stdout); fputs(cell, stdout); fputs("\033[0m\n", stdout);
+    }
+    fflush(stdout);
+}
+static int qr_cli(const char *text) {
+    if (!qr_prepare(text)) { fprintf(stderr, "bluplay: QR text is too long (max 271 bytes)\n"); return 1; }
+    qr_print(); return 0;
+}
+/* 1 when the QR (plus its URL line and 4-module quiet zone) fits. Last line is W-1 cells, so width must be < W. */
+static int qr_overlay(void) {
+    if (!qr_show || qr_n <= 0 || !foot_override) return 0;
+    int side = qr_n + 8, qh = (side + 1) / 2;
+    if (side > W - 1 || qh + 1 > H) return 0;
+    int y0 = H - (qh + 1);
+    for (int i = 0; i < qh + 1; i++) breset(&rows[y0 + i]);
+    rput(y0, foot_override, W, A_REV, 1);
+    char cell[256];
+    for (int r = 0; r < qh; r++) {
+        int y = y0 + 1 + r, w = y == H - 1 ? W - 1 : W;
+        qr_glyphs(cell, r);
+        rput(y, cell, side, A_QR, 0);
+        if (w > side) rput(y, "", w - side, 0, 0);
+    }
+    return 1;
+}
+
 static void draw(void) {
     if (noui) return;
     term_size();
@@ -1530,14 +1834,16 @@ static void draw(void) {
         } else rput(y, "", rw, 0, 0);
     }
     const char *left = (wall() - msgt < 5) ? msg : foot_sel();
-    if (foot_override) rput(H - 1, foot_override, W - 1, foot_attr, 1);
-    else if (idx_active) {
-        char ms[16]; mmss(ms, sizeof ms, wall() - IDX.t0);
-        char prog[80]; snprintf(prog, sizeof prog, "Indexing: %d  %c  %s", IDX.n, "|/-\\"[(int)((unsigned long long)(wall() * 4) % 4)], ms);
-        int pw = (int)strlen(prog);
-        if (pw + 12 < W) { rput(H - 1, left, W - pw - 2, A_DIM, 0); rput(H - 1, " ", 1, 0, 0); rput(H - 1, prog, pw, A_BOLD, 0); }
-        else rput(H - 1, prog, W - 1, A_BOLD, 0);
-    } else rput(H - 1, left, W - 1, A_DIM, 0);
+    if (!qr_overlay()) {   /* else the URL line and the QR replace the bottom of the screen */
+        if (foot_override) rput(H - 1, foot_override, W - 1, foot_attr, 1);
+        else if (idx_active) {
+            char ms[16]; mmss(ms, sizeof ms, wall() - IDX.t0);
+            char prog[80]; snprintf(prog, sizeof prog, "Indexing: %d  %c  %s", IDX.n, "|/-\\"[(int)((unsigned long long)(wall() * 4) % 4)], ms);
+            int pw = (int)strlen(prog);
+            if (pw + 12 < W) { rput(H - 1, left, W - pw - 2, A_DIM, 0); rput(H - 1, " ", 1, 0, 0); rput(H - 1, prog, pw, A_BOLD, 0); }
+            else rput(H - 1, prog, W - 1, A_BOLD, 0);
+        } else rput(H - 1, left, W - 1, A_DIM, 0);
+    }
     flush_frame();
 }
 #define NHELP ((int)(sizeof HELP_LINES / sizeof HELP_LINES[0]) - 1)   /* without the NULL sentinel; the terminal may be taller than the text */
@@ -1670,7 +1976,12 @@ static int ytm_present(void) {   /* 1 signed in, 0 not, -1 error. Signed in <=> 
 }
 static int ytm_login_cli(void) {
     char url[400]; ytm_cred_url(url, sizeof url);
-    printf("%s\n", url); fflush(stdout);
+    printf("%s\n", url); fflush(stdout);   /* unchanged first line, so a pipe stays a URL */
+    if (isatty(1) && qr_prepare(url)) {
+        struct winsize ws;
+        int side = qr_n + 8, lines = (side + 1) / 2;
+        if (ioctl(1, TIOCGWINSZ, &ws) == 0 && ws.ws_col >= side + 1 && ws.ws_row >= lines + 1) qr_print();
+    }
     int y = ytm_present();
     if (y < 0) { fprintf(stderr, "Error: %s\n", ERR); return 1; }
     if (y) { printf("YouTube Music is already signed in.\n"); fflush(stdout); return 0; }
@@ -1896,21 +2207,22 @@ static int ytm_login_ui(int want_on) {   /* 1 = reached want_on, 0 = cancel/time
     ytm_cred_url(url, sizeof url);
     xsnprintf(line, sizeof line, "%s  %s", want_on ? "Sign in (Esc cancels):" : "Sign out (Esc cancels):", url);
     foot_override = line; foot_attr = A_REV;
+    qr_show = qr_prepare(url);
     double deadline = mono() + 180, next = mono();
     for (;;) {
         double now = mono();
         if (now >= next) {
             int y = ytm_present(); next = mono() + 2;
-            if (y >= 0 && y == want_on) { foot_override = NULL; return 1; }
+            if (y >= 0 && y == want_on) { foot_override = NULL; qr_show = 0; return 1; }
         }
-        if (mono() >= deadline) { foot_override = NULL; say("YouTube Music: timed out"); return 0; }
+        if (mono() >= deadline) { foot_override = NULL; qr_show = 0; say("YouTube Music: timed out"); return 0; }
         draw();
         double left = (next < deadline ? next : deadline) - mono();
         int wait = (int)(left * 1000); if (wait < 50) wait = 50; if (wait > 2000) wait = 2000;
         int k = read_key(wait);
-        if (got_sig || k == 'q' || k == 3) { foot_override = NULL; return -1; }
+        if (got_sig || k == 'q' || k == 3) { foot_override = NULL; qr_show = 0; return -1; }
         if (got_winch) { got_winch = 0; continue; }
-        if (k == 27 || k == 'h' || k == 127 || k == 8 || k == K_LEFT) { foot_override = NULL; say("Cancelled"); return 0; }
+        if (k == 27 || k == 'h' || k == 127 || k == 8 || k == K_LEFT) { foot_override = NULL; qr_show = 0; say("Cancelled"); return 0; }
     }
 }
 static void ytm_auth_done(int want_on) {
@@ -4119,6 +4431,7 @@ static void usage(FILE *o) {
           "      --reindex              rescan the player's library and show progress\n"
           "      --shares               list the network shares the player indexes (N in the player manages them)\n"
           "      --ytm-login            print the YouTube Music sign-in URL and wait until the player is signed in\n"
+          "      --qr TEXT              print TEXT as a QR code and exit\n"
           "      --seek [+|-]SECONDS    jump to that position in the current track (+/-: relative) and exit\n"
           "      --group IP[:PORT]      add that player to this player's group (multi-room) and exit\n"
           "      --ungroup IP[:PORT]    remove that player from the group and exit\n"
@@ -4229,7 +4542,7 @@ int main(int argc, char **argv) {
     else { cfg_default_path(CFG.cfgpath, sizeof CFG.cfgpath); if (CFG.cfgpath[0]) cfg_load(CFG.cfgpath, 0); }
     cfg_env();
 
-    enum { M_TUI, M_STATUS, M_QUEUE, M_REINDEX, M_SHARES, M_DISCOVER, M_GROUP, M_UNGROUP, M_SEEK, M_YTMLOGIN } mode = M_TUI; const char *gip = NULL;
+    enum { M_TUI, M_STATUS, M_QUEUE, M_REINDEX, M_SHARES, M_DISCOVER, M_GROUP, M_UNGROUP, M_SEEK, M_YTMLOGIN } mode = M_TUI; const char *gip = NULL, *qr_text = NULL;
     int no_ui = 0; char **files = xrealloc(NULL, (size_t)argc * sizeof(char *)); int nfiles = 0, only_files = 0;
     for (int i = 1; i < argc; i++) {
         char *a = argv[i], *val = NULL, opt[64];
@@ -4268,6 +4581,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(opt, "--reindex")) mode = M_REINDEX;
         else if (!strcmp(opt, "--shares")) mode = M_SHARES;
         else if (!strcmp(opt, "--ytm-login")) mode = M_YTMLOGIN;
+        else if (!strcmp(opt, "--qr")) { NEEDVAL(); qr_text = val; }
         else if (!strcmp(opt, "--group") || !strcmp(opt, "--ungroup")) { NEEDVAL(); gip = val; mode = opt[2] == 'g' ? M_GROUP : M_UNGROUP; }
         else if (!strcmp(opt, "--seek")) { NEEDVAL(); gip = val; mode = M_SEEK; }
         else if (!strcmp(opt, "--no-ui")) no_ui = 1;
@@ -4275,6 +4589,7 @@ int main(int argc, char **argv) {
 #undef NEEDVAL
     }
     cfg_apply_shares();
+    if (qr_text) { free(files); return qr_cli(qr_text); }   /* before discovery: never touches a player */
     if (mode == M_DISCOVER) { free(files); return discover_cli(); }
     int interactive = mode == M_TUI && !no_ui && isatty(0) && isatty(1);
     if (pick_host(interactive, mode != M_TUI && mode != M_REINDEX && !nfiles, interactive && !nfiles) < 0) { free(files); return 1; }

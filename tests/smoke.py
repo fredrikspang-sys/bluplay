@@ -92,7 +92,104 @@ try:
     srv("/_x?ytm=0"); svc = srv("/Services?schemaVersion=35"); ok("/Services omits YTM when signed out", 'name="YTM"' not in svc, svc)
     srv("/_x?ytm=1")
     rc, out, err = run(["--ytm-login", "--host", HOSTARG])
-    ok("--ytm-login prints the sign-in URL when already signed in", rc == 0 and "http://127.0.0.1/credentials?service=YTM&noheader=1&schemaVersion=36&playnum=1" in out and "already signed in" in out, (rc, out, err))
+    YTMURL = "http://127.0.0.1/credentials?service=YTM&noheader=1&schemaVersion=36&playnum=1"
+    ok("--ytm-login prints the sign-in URL when already signed in", rc == 0 and out.splitlines()[0] == YTMURL and "already signed in" in out, (rc, out, err))
+    ok("piped --ytm-login has no QR (stdout is not a tty)", "\u2580" not in out and "\u2584" not in out and "\u2588" not in out and "38;5;16" not in out, out[:200])
+    def pty_out(args, nrows, ncols, timeout=8):   # winsize is set before exec, so the QR fit check cannot race
+        master, slave = pty.openpty()
+        fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", nrows, ncols, 0, 0))
+        p = subprocess.Popen([BIN] + args, env=env(TERM="xterm-256color"), stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
+        os.close(slave)
+        data = b""
+        end = time.time() + timeout
+        while time.time() < end and p.poll() is None:
+            r, _, _ = select.select([master], [], [], 0.05)
+            if not r: continue
+            try: d = os.read(master, 65536)
+            except OSError: break
+            if not d: break
+            data += d
+        if p.poll() is None: p.kill()
+        while True:
+            r, _, _ = select.select([master], [], [], 0.02)
+            if not r: break
+            try: d = os.read(master, 65536)
+            except OSError: break
+            if not d: break
+            data += d
+        code = p.wait(timeout=2)
+        os.close(master)
+        return data.decode("utf-8", "replace"), code
+    wide, wc = pty_out(["--ytm-login", "--host", HOSTARG], 40, 100)
+    ok("--ytm-login on a tty prints the URL then a QR", wc == 0 and wide.splitlines()[0] == YTMURL and "\u2588" in wide and "\033[38;5;16;48;5;231m" in wide and "already signed in" in wide, (wc, wide[:120]))
+    narrow, nc = pty_out(["--ytm-login", "--host", HOSTARG], 10, 40)
+    ok("--ytm-login on a tiny tty prints only the URL", nc == 0 and YTMURL in narrow and "\u2588" not in narrow and "\u2580" not in narrow and "already signed in" in narrow, (nc, narrow[:160]))
+    logp = os.path.join(TMP, "req.log"); log_before = os.path.getsize(logp)
+    rc, out, err = run(["--qr"])
+    ok("--qr needs a value", rc == 2 and "needs a value" in err, (rc, err))
+    rc, out, err = run(["--qr", "Z" * 300])
+    ok("--qr rejects text past version 10", rc == 1 and out == "" and "too long" in err, (rc, out, err))
+    ok("--qr does not contact the player", os.path.getsize(logp) == log_before, "")
+    try:
+        import segno
+    except ImportError:
+        segno = None
+    try:
+        from PIL import Image
+        import zxingcpp
+    except ImportError:
+        Image = zxingcpp = None
+    if segno is None and zxingcpp is None:
+        print("skip QR decode tests (python modules segno / pillow / zxing-cpp not installed)")
+    else:
+        BLOCK = {" ": (0, 0), "\u2584": (0, 1), "\u2580": (1, 0), "\u2588": (1, 1)}
+        def qr_mods(text):
+            rows = []
+            for line in text.splitlines():
+                if "\033[38;5;16;48;5;231m" not in line: continue
+                body = line.split("m", 1)[1].split("\033", 1)[0]
+                bits = []; i = 0
+                while i < len(body):
+                    ch = body[i]
+                    if ch not in BLOCK: return None, None
+                    bits.append(BLOCK[ch]); i += 1
+                rows.append(bits)
+            if not rows: return None, None
+            mods = []
+            for r in rows:
+                mods.append([t for t, b in r]); mods.append([b for t, b in r])
+            if len(mods) == len(mods[0]) + 1 and not any(mods[-1]): mods.pop()
+            if len(mods) < 21 or len(mods) != len(mods[0]): return None, None
+            n = len(mods) - 8
+            return mods, [row[4:4 + n] for row in mods[4:4 + n]]
+        def check_qr(label, text, min_ver):
+            rc, out, err = run(["--qr", text])
+            full, core = qr_mods(out) if rc == 0 else (None, None)
+            ver = (len(core) - 17) // 4 if core else 0
+            good = rc == 0 and core is not None and ver >= min_ver
+            detail = "v%d rc=%s" % (ver, rc)
+            if good and segno is not None:
+                q = segno.make(text, error="l", mode="byte", boost_error=False, micro=False)
+                ref = [[1 if c else 0 for c in row] for row in q.matrix_iter(scale=1, border=0)]
+                good = list(map(list, ref)) == core and q.version == ver and str(q.error) in ("L", "l", "ERROR_LEVEL_L")
+                detail = "segno v%s mask %s err %s" % (q.version, q.mask, q.error)
+            if good and zxingcpp is not None:
+                h, w = len(full), len(full[0]); scale = 8
+                im = Image.new("L", (w * scale, h * scale), 255); px = im.load()
+                for y in range(h):
+                    for x in range(w):
+                        if full[y][x]:
+                            for dy in range(scale):
+                                for dx in range(scale): px[x * scale + dx, y * scale + dy] = 0
+                hit = zxingcpp.read_barcode(im)
+                good = bool(hit and hit.text == text and hit.ec_level == "L")
+                if not good: detail = "zxing %r %s" % (getattr(hit, "text", None), getattr(hit, "ec_level", None))
+            ok(label, good, (detail, err))
+        check_qr("QR v1 matches", "hi", 1)
+        check_qr("QR v5 (longer than an IPv4 sign-in URL)", "http://192.168.1.50/credentials?service=YTM&noheader=1&schemaVersion=36&playnum=1", 5)
+        check_qr("QR v7 (long hostname, version info)", "http://" + ("h" * 66) + "/credentials?service=YTM&noheader=1&schemaVersion=36&playnum=1", 7)
+        check_qr("QR v10 (unequal blocks)", "K" * 231, 10)
+        check_qr("QR of the IPv4 sign-in URL", YTMURL, 4)
     srv("/_x?ytm=0")
     t_login = time.time()
     lp = subprocess.Popen([BIN, "--ytm-login", "--host", HOSTARG], env=env(), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -291,12 +388,13 @@ try:
             os.kill(pid, signal.SIGKILL); os.waitpid(pid, 0); code = "hung"
         ok("UI: q quits cleanly (exit 0, no sanitizer report)", code == 0 and not BAD.search(raw[0]), (code, BAD.search(raw[0])))
 
-        def session(**kw):   # a fresh UI instance; returns (screen text getter, key sender, quit -> (exit code, raw output))
+        def session(ui_rows=None, ui_cols=None, **kw):   # a fresh UI instance; returns (screen text getter, key sender, quit -> (exit code, raw output))
+            ur = rows if ui_rows is None else ui_rows; uc = cols if ui_cols is None else ui_cols
             pid, fd = pty.fork()
             if pid == 0:
                 os.execve(BIN, [BIN, "--host", HOSTARG], dict(env(**kw), TERM="xterm-256color"))
-            fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
-            sc = pyte.Screen(cols, rows); st = pyte.ByteStream(sc); rw = [b""]
+            fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", ur, uc, 0, 0))
+            sc = pyte.Screen(uc, ur); st = pyte.ByteStream(sc); rw = [b""]
             def pm(t):
                 end = time.time() + t
                 while time.time() < end:
@@ -470,9 +568,30 @@ try:
         ky(b"h"); ok("UI: root offers sign-in", wt(lambda: "Sign in to YouTube Music" in tx(), 6), tx())
         ky(b"g"); ky(b"s"); ky(b"\r", 0.3)
         ok("UI: sign-in shows the credentials URL", wt(lambda: "credentials?service=YTM" in tx(), 4), tx()[-160:])
+        def qr_paint():
+            blocks = set("\u2580\u2584\u2588"); n = 0; dark = quiet = None
+            for y in range(len(sc.display)):
+                for x in range(len(sc.display[y])):
+                    c = sc.buffer[y][x]
+                    if c.data in blocks:
+                        n += 1
+                        if c.data == "\u2588" and dark is None: dark = c
+                    elif n and quiet is None and c.data == " " and c.bg not in ("default", ""):
+                        quiet = c
+            return n, dark, quiet
+        nblk, dark, quiet = qr_paint()
+        ok("UI: sign-in QR is black on white under the URL", nblk > 40 and dark is not None and dark.fg == "000000" and dark.bg == "ffffff"
+           and quiet is not None and quiet.bg == "ffffff" and quiet.fg == "000000", (nblk, getattr(dark, "fg", None), getattr(dark, "bg", None), getattr(quiet, "fg", None), getattr(quiet, "bg", None)))
         srv("/_x?ytm=1")
         ok("UI: sign-in opens YouTube Music", wt(lambda: "Signed in to YouTube Music" in tx() and "Speed dial" in tx(), 8), tx()[-240:])
         code, rw = quit(); ok("UI: sign-in session quits cleanly", code == 0 and not BAD.search(rw), (code, BAD.search(rw)))
+        srv("/_x?ytm=0")
+        sc, tx, wt, ky, quit = session(ui_rows=12, ui_cols=80)
+        ok("UI: 12x80 starts", wt(lambda: "Alpha" in tx(), 10), tx()[:240])
+        ky(b"h"); ok("UI: 12x80 root offers sign-in", wt(lambda: "Sign in to YouTube Music" in tx(), 6), tx())
+        ky(b"g"); ky(b"s"); ky(b"\r", 0.4)
+        ok("UI: terminal too small for the QR shows the URL only", wt(lambda: "credentials?service=YTM" in tx(), 4) and not any(ch in tx() for ch in "\u2580\u2584\u2588"), tx()[-200:])
+        code, rw = quit(); ok("UI: tiny sign-in session quits cleanly", code == 0 and not BAD.search(rw), (code, BAD.search(rw)))
         srv("/_x?ytm=1")
 finally:
     fake.kill(); mdns.kill(); lsdp.kill(); shutil.rmtree(TMP, ignore_errors=True)

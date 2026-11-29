@@ -214,7 +214,7 @@ When the player exposes YouTube Music (the YTM service, only while signed in), t
 now, `h` goes back, and `f` searches with `GET /Search?service=YTM&expr=` (not in the capture; unconfirmed on
 a real player). Otherwise the root shows **Sign in to YouTube Music** and the URL
 `http://<player>/credentials?service=YTM&noheader=1&schemaVersion=36&playnum=1` (open it in a browser; Esc
-cancels; the same page signs out). `F` loves the playing track when `/Status` offers it. `bluplay --ytm-login` prints the URL and waits.
+cancels; the same page signs out). `F` loves the playing track when `/Status` offers it. `bluplay --ytm-login` prints the URL and waits. The sign-in URL is also shown as a QR code.
 
 ## Keybindings
 
