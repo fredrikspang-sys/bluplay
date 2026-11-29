@@ -1,6 +1,6 @@
 # bluplay
 
-**A minimalistic terminal music player for BluOS streamers — browse your local music library by folder/album and manage the play queue. Nothing else: no streaming services, no radio, no settings menus.**
+**A minimalistic terminal music player for BluOS streamers — browse your local music library by folder/album, play YouTube Music when the player is signed in, and manage the play queue. No other streaming services, no radio, no settings menus.**
 
 bluplay is a small, dependency-free C program that talks to a BluOS player (Bluesound, NAD, ...) over its
 HTTP API on your LAN. It is aimed at people who keep their music as files on a NAS or network share that
@@ -207,6 +207,15 @@ add or remove that player; any other key closes the list. The player bluplay con
 (BluOS `/AddSlave` and `/RemoveSlave`), so playback, queue and volume commands go to it and the grouped
 players follow. From a shell: `bluplay --group IP[:PORT]` and `bluplay --ungroup IP[:PORT]`.
 
+## YouTube Music
+
+When the player exposes YouTube Music (the YTM service, only while signed in), the library root has a
+**YouTube Music** entry. Enter opens a screen, plays a track, or applies a filter chip; `a` queues, `A` plays
+now, `h` goes back, and `f` searches with `GET /Search?service=YTM&expr=` (not in the capture; unconfirmed on
+a real player). Otherwise the root shows **Sign in to YouTube Music** and the URL
+`http://<player>/credentials?service=YTM&noheader=1&schemaVersion=36&playnum=1` (open it in a browser; Esc
+cancels; the same page signs out). `F` loves the playing track when `/Status` offers it. `bluplay --ytm-login` prints the URL and waits.
+
 ## Keybindings
 
 Global (both panes):
@@ -225,6 +234,7 @@ Global (both panes):
 | `s` | shuffle on/off (player shuffles the current queue's play order) |
 | `r` | repeat: off -> queue -> track -> off |
 | `m` | mute on/off (the volume level is kept; `MUTED` in the top line) |
+| `F` | love the playing YouTube Music track, when the player offers a love action |
 | `S` | stop (`Space` starts again) |
 | `z` | sleep timer: off -> 15 -> 30 -> 45 -> 60 -> 90 min -> off (`sleep Nm` in the top line); see *Sleep at zero* below |
 | `P` | presets: list the player's presets, `1`-`9` plays one |
@@ -273,7 +283,7 @@ expected to work, but have not been tested. Reports are welcome.
 
 ## Limitations
 
-- Local library only: no streaming services, internet radio or player settings (presets can only be played, with `P`).
+- Local library and YouTube Music (sign-in happens in a browser, on the player). No other streaming services, internet radio or player settings (presets can only be played, with `P`).
 - IPv4 only.
 - Grouping is basic: the player bluplay controls is always the group master, and at most 9 other players are listed.
 - Some modern terminal emoji/wide characters may be measured incorrectly (bluplay has its own small

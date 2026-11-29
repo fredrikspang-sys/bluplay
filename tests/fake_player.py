@@ -4,7 +4,9 @@
 Implements the subset of the BluOS HTTP API that bluplay uses (/Status with long-poll,
 /SyncStatus, /Playlist, /Browse, /Add, /Play, /Pause, /Skip, /Back, /Volume, /Delete,
 /Clear, /Reindex, /Stop, /Move, /Sleep, /Presets, /Preset, /Volume?mute,
-/Save, /Playlists, saved playlists under /Browse?key=BluOS:, /Load, /Delete?name=) on 127.0.0.1, backed by a small invented music library.
+/Save, /Playlists, saved playlists under /Browse?key=BluOS:, /Load, /Delete?name=,
+/Services, and the YouTube Music screens under /ui plus /Search and /Action) on 127.0.0.1,
+backed by a small invented music library.
 
 Network shares (music library), shaped like a NAD C390 (BluOS 4.18), with invented addresses:
   PORT    /Settings?id=... answers 301 to the settings port (like the real player: 11000 -> 11001);
@@ -31,6 +33,7 @@ Test-only control endpoint: /_x?resetq=N&song=I&state=play|pause|stop&vol=V
   /_x?sleep=N sets the sleep timer to N minutes; /_x?sleepend=pause|none[&delay=S] ends it (sleep field empty) and
        either pauses the player (after S seconds, like most BluOS firmware) or keeps playing (like the NAD)
   /_x?fixed=1 fixed volume (/Status and /Volume report -1, level changes are ignored)
+  /_x?ytm=0|1  YouTube Music signed out / in (default in). /_x?loved=1 lists love actions received.
 """
 import http.server, socketserver, urllib.parse as up, sys, time, os, random, hashlib, threading, re
 from xml.sax.saxutils import escape, quoteattr as qa
@@ -53,6 +56,16 @@ def make_queue(n): return [dict(t="Track %d" % (i + 1), a="Queue Artist", b="Que
 
 Q = make_queue(int(os.environ.get("FAKE_QN", "4")))
 S = {"state": "play", "vol": 40, "db": -40, "pid": 1, "song": 0, "base": 0.0, "t0": time.time(), "idx_t0": 0, "idx_dur": 0, "shuffle": 0, "repeat": 2, "mute": 0, "sleep": 0, "fixed": 0}
+YTM = {"on": 1, "filter": "music"}   # /_x?ytm=0|1; filter set by /ui/action?Cfilter=
+LOVED = []
+YTM_TITLES = {
+    "YTM:tracks/DYrByNjvhXQ": ("Tatry we mgle", "YouTube Music", "Speed dial"),
+    "YTM:tracks/abcdefghijk": ("Second song", "YouTube Music", "Speed dial"),
+    "YTM:tracks/EXTRA123456": ("Extra track", "YouTube Music", "Speed dial"),
+    "YTM:tracks/ie1mal-mjus": ("тихий океан 2025", "неаринаменя", "тихий океан 2025"),
+    "YTM:tracks/PODCAST1234": ("A podcast", "YouTube Music", "Podcasts"),
+    "YTM:tracks/LIKED123456": ("Liked song", "YouTube Music", "Library"),
+}
 PRESETS = [dict(id=1, name="Radio One"), dict(id=2, name="Jazz & Blues")]   # /Presets, /Preset?id=N
 SLEEPS = [15, 30, 45, 60, 90, 0]   # each /Sleep steps the timer
 DELLOG = []
@@ -70,11 +83,21 @@ def idxn():
     return 0 if e >= S["idx_dur"] else 1 + int(e * 500)
 def core():
     s = Q[S["song"]] if 0 <= S["song"] < len(Q) else None
+    ytm = bool(s and s["f"].startswith("YTM:"))
+    fmt = "AAC 256\u2009kb/s" if ytm else "FLAC 16/44.1"   # thin space, as on the player
+    extra = ""
+    if ytm:
+        love = up.quote(s["f"][4:], safe="")
+        extra = ('<service>YTM</service><quality>256</quality><actions>'
+                 '<action name="love" url="/Action?service=YTM&amp;love=%s" type="thumbs" text="Love"/>'
+                 '</actions>') % love
     return ("<state>%s</state><pid>%d</pid><song>%d</song><title1>%s</title1><title2>%s</title2><title3>%s</title3>"
-            "<volume>%d</volume><db>%d</db><totlen>200</totlen><indexing>%d</indexing><streamFormat>FLAC 16/44.1</streamFormat><shuffle>%d</shuffle><repeat>%d</repeat><mute>%d</mute>%s<sleep>%s</sleep>%s") % (
+            "<volume>%d</volume><db>%d</db><totlen>200</totlen><indexing>%d</indexing><streamFormat>%s</streamFormat>"
+            "<shuffle>%d</shuffle><repeat>%d</repeat><mute>%d</mute>%s<sleep>%s</sleep>%s%s") % (
         S["state"], S["pid"], S["song"], escape(s["t"]) if s else "", escape(s["a"]) if s else "", escape(s["b"]) if s else "",
-        -1 if S["fixed"] else S["vol"], S["db"], idxn(), S["shuffle"], S["repeat"], smute(), ("<muteDb>%d</muteDb>" % S["db"]) if smute() else "",
-        S["sleep"] or "", ("<fn>%s</fn>" % escape(s["f"])) if s else "")
+        -1 if S["fixed"] else S["vol"], S["db"], idxn(), escape(fmt), S["shuffle"], S["repeat"], smute(),
+        ("<muteDb>%d</muteDb>" % S["db"]) if smute() else "", S["sleep"] or "", extra,
+        ("<fn>%s</fn>" % escape(s["f"])) if s else "")
 def etag(c): return hashlib.md5(c.encode()).hexdigest()
 def sect(n): return n[:1].upper() if n[:1].isalpha() and n[:1].isascii() else "#"
 def aitem(i):
@@ -184,6 +207,87 @@ def add_share(form):
     if NS["fail"]: NS["fail"] = 0; return "<error><message>Addshare failed</message></error>"
     SHARES.append(sn); return "<success/>"
 
+def ytm_song(fn):
+    t = YTM_TITLES.get(fn)
+    if t: return dict(t=t[0], a=t[1], b=t[2], f=fn)
+    return dict(t=(fn or "?").rsplit("/", 1)[-1], a="YouTube Music", b="", f=fn or "")
+def qget(qs, k, d=None): return qs.get(k, [d])[0]
+def apply_add(qs):
+    g = lambda k, d=None: qget(qs, k, d)
+    if "file" in qs:
+        f = g("file") or ""
+        if f.startswith("YTM:"): Q.append(ytm_song(f))
+        else: Q.append(dict(t=os.path.splitext(os.path.basename(f))[0], a="Added Artist", b="Added Album", f=f))
+    elif "album" in qs:
+        i = int(g("album"))
+        for j, t in enumerate(ALBUMS[i]["tracks"]): Q.append(dict(t=t, a=ALBUMS[i]["a"], b=ALBUMS[i]["n"], f=tfile(i, j)))
+    elif g("albumid"):
+        Q.append(dict(t="тихий океан 2025", a="неаринаменя", b="Album", f="YTM:tracks/ie1mal-mjus"))
+    if g("playnow") == "1" and Q: S["song"] = len(Q) - 1; S["state"] = "play"; setpos(0)
+    S["pid"] += 1; bump()
+def apply_load(qs):
+    g = lambda k, d=None: qget(qs, k, d)
+    if g("service") == "YTM":
+        Q[:] = [dict(t=g("name") or "Mix", a="YouTube Music", b="Mix", f="YTM:mix:" + (g("id") or ""))]
+    else:
+        Q[:] = [dict(q) for q in SAVED.get(g("name"), [])]
+    S["song"] = 0 if Q else -1; S["state"] = "play" if Q else "stop"; setpos(0)
+    S["pid"] += 1; bump()
+def prf_target(query):
+    """Value of the real u= parameter (at the start, or after &). The rest of the raw query, unquoted once.
+    A client that appends &where= / &clear= leaves those inside this value; a query split on & would drop them."""
+    s = query or ""; pos = 0
+    while True:
+        j = s.find("u=", pos)
+        if j < 0: return ""
+        if j == 0 or s[j - 1] == "&": return up.unquote(s[j + 2:])
+        pos = j + 2
+def ytm_set_filter(c):
+    c = c or ""
+    if "podcast" in c: YTM["filter"] = "podcast"
+    elif "@all" in c or c.endswith("~all"): YTM["filter"] = "all"   # do not treat the "all" inside "music" as All
+    else: YTM["filter"] = "music"
+def ytm_chip(text, key, sel):
+    return ('<item text=%s%s><action type="player-link" URI="/ui/action?Cfilter=%s" refreshScreen="true"/></item>'
+            % (qa(text), ' selected="true"' if sel else "", key))
+def ytm_home():
+    f = YTM["filter"]
+    chips = (ytm_chip("All", "YTM-0~%40all", f == "all") + ytm_chip("Music", "YTM-0~music", f == "music")
+             + ytm_chip("Podcasts", "YTM-0~podcast", f == "podcast"))
+    lib = ('<row id="first-0" title="Library"><action type="browse" URI="/ui/browseMenuGroup?service=YTM&amp;menuGroupId=YTM-Favourites" '
+           'resultType="screen" title="Library"/></row>')
+    va = "/ui/BrowseObjects?type=BrowseMenu&amp;service=YTM&amp;title=Speed+dial&amp;url=/RadioBrowse?url=musicSections/opaque"
+    if f == "podcast":
+        body = ('<row id="pods" title="Podcasts for you"><list><item title="A podcast" duration="12:00">'
+                '<action type="player-link" URI="/ui/prf?u=/Add?playnow=1&amp;file=YTM:tracks/PODCAST1234"/></item></list></row>')
+    else:
+        body = (
+            '<row id="speed" title="Speed dial"><action type="browse" URI="%s" resultType="screen" title="Speed dial"/>'
+            '<menuAction text="View All"><action type="browse" URI="%s" resultType="screen"/></menuAction><list>'
+            '<item title="Tatry we mgle" duration="3:50"><action type="player-link" URI="/ui/prf?u=/Add?playnow=1&amp;file=YTM:tracks/DYrByNjvhXQ"/></item>'
+            '<item title="Second song" duration="2:10"><action type="player-link" URI="/ui/prf?u=/Add?playnow=1&amp;file=YTM:tracks/abcdefghijk"/></item>'
+            '</list></row>'
+            '<row id="mixed" title="Mixed for you"><menuAction text="View All"><action type="browse" URI="%s" resultType="screen"/></menuAction>'
+            '<largeThumbnail title="Refleksjon og sjelefred" subTitle="A mix of songs">'
+            '<action type="browse" URI="/ui/browseContext?service=YTM&amp;title=Refleksjon&amp;type=Playlist&amp;url=/Playlists?service=YTM&amp;playlistid=YTM:mix:playlists/RD1" resultType="screen"/>'
+            '<playAction type="player-link" URI="/ui/prf?u=/Load?service=YTM&amp;name=Refleksjon&amp;id=YTM:mix:playlists/RD1"/>'
+            '</largeThumbnail></row>') % (va, va, va)
+    return ('<screen id="screen-YTM" service="YTM" navigationTitle="YouTube Music"><selectorMenu>%s</selectorMenu>%s%s</screen>'
+            % (chips, lib, body))
+VIEWALL = ('<screen id="screen-YTM-Objects" service="YTM" navigationTitle="Speed dial"><list>'
+           '<item title="Tatry we mgle" duration="3:50"><action type="player-link" URI="/ui/prf?u=/Add?playnow=1&amp;file=YTM:tracks/DYrByNjvhXQ"/></item>'
+           '<item title="Extra track" duration="1:00"><action type="player-link" URI="/ui/prf?u=/Add?playnow=1&amp;file=YTM:tracks/EXTRA123456"/></item>'
+           '</list></screen>')
+FAV = ('<screen id="screen-YTM-Favourites" service="YTM" navigationTitle="Library"><row id="liked" title="Liked songs"><list>'
+       '<item title="Liked song" duration="3:00"><action type="player-link" URI="/ui/prf?u=/Add?playnow=1&amp;file=YTM:tracks/LIKED123456"/></item>'
+       '</list></row></screen>')
+ALBUM = ('<screen id="screen-YTM-Album" service="YTM" navigationTitle="YouTube Music">'
+         '<header title="тихий океан 2025" subTitle="неаринаменя" subSubTitle="Single - 3:55">'
+         '<button text="Play all"><action type="player-link" URI="/ui/prf?u=/Add?playnow=1&amp;service=YTM&amp;albumid=releases/OLAK&amp;shuffle=0"/></button>'
+         '<button text="Shuffle"><action type="player-link" URI="/ui/prf?u=/Add?albumid=releases/OLAK&amp;playnow=1&amp;service=YTM&amp;shuffle=1&amp;where=nextAlbum"/></button>'
+         '</header><list><item track="1" title="тихий океан 2025" duration="3:55">'
+         '<action type="player-link" URI="/ui/prf?u=/Add?playnow=1&amp;file=YTM:tracks/ie1mal-mjus"/></item></list></screen>')
+
 LOOP = [0]
 GRP = set()   # (ip, port) of grouped players (AddSlave/RemoveSlave)
 class H(http.server.BaseHTTPRequestHandler):
@@ -238,6 +342,8 @@ class H(http.server.BaseHTTPRequestHandler):
             if "addsharefail" in qs: NS["fail"] = int(g("addsharefail"))
             if "creds" in qs: x = '<creds user=%s pwlen="%d"/>' % (qa(NS["user"]), NS["pwlen"])
             if "dellog" in qs: x = "<dellog>%s</dellog>" % "".join('<id id="%d"/>' % i for i in DELLOG)
+            if "ytm" in qs: YTM["on"] = 1 if g("ytm") != "0" else 0
+            if "loved" in qs: x = "<loved>%s</loved>" % "".join("<id>%s</id>" % escape(i) for i in LOVED)
             bump(); x = x or "<ok/>"
         elif p == "/Reindex":
             if idxn() == 0: S["idx_t0"] = time.time(); S["idx_dur"] = float(os.environ.get("FAKE_IDX_SECS", "3"))
@@ -260,17 +366,10 @@ class H(http.server.BaseHTTPRequestHandler):
             n = g("name", ""); SAVED[n] = [dict(q) for q in Q]; S["pid"] += 1; bump(); x = "<saved><entries>%d</entries></saved>" % len(Q)   # real player: queue id +1
         elif p == "/Playlists":
             x = '<playlists service="BluOS">%s</playlists>' % "".join("<name>%s</name>" % escape(n) for n in sorted(SAVED))
-        elif p == "/Load":   # load a saved playlist: replaces the queue and plays it
-            Q[:] = [dict(q) for q in SAVED.get(g("name"), [])]; S["song"] = 0 if Q else -1; S["state"] = "play" if Q else "stop"; setpos(0)
-            S["pid"] += 1; bump(); x = "<loaded service=\"BluOS\"><entries>%d</entries></loaded>" % len(Q)
+        elif p == "/Load":   # load a saved playlist, or a YTM mix: replaces the queue and plays it
+            apply_load(qs); x = '<loaded service="%s"><entries>%d</entries></loaded>' % ("YTM" if g("service") == "YTM" else "BluOS", len(Q))
         elif p == "/Add":
-            if "file" in qs:
-                f = g("file"); Q.append(dict(t=os.path.splitext(os.path.basename(f))[0], a="Added Artist", b="Added Album", f=f))
-            elif "album" in qs:
-                i = int(g("album"))
-                for j, t in enumerate(ALBUMS[i]["tracks"]): Q.append(dict(t=t, a=ALBUMS[i]["a"], b=ALBUMS[i]["n"], f=tfile(i, j)))
-            if g("playnow") == "1": S["song"] = len(Q) - 1; S["state"] = "play"; setpos(0)
-            S["pid"] += 1; bump(); x = "<addsong/>"
+            apply_add(qs); x = "<addsong/>"
         elif p == "/Play":
             if "seek" in qs: setpos(float(g("seek")))
             elif "id" in qs: S["song"] = int(g("id")); setpos(0)
@@ -311,6 +410,29 @@ class H(http.server.BaseHTTPRequestHandler):
             if Q: S["song"] = (S["song"] + 1) % len(Q)
             setpos(0); bump(); x = "<id>%d</id>" % S["song"]
         elif p == "/Back": setpos(0); bump(); x = "<id>%d</id>" % S["song"]
+        elif p == "/Services":
+            ytm = '<service name="YTM" displayname="YouTube Music" type="CloudService"/>' if YTM["on"] else ""
+            x = '<services>%s<service name="LocalMusic" displayname="Library" type="LocalMusic"/></services>' % ytm
+        elif p == "/ui/browseMenuGroup" and g("service") == "YTM":
+            x = FAV if g("menuGroupId") == "YTM-Favourites" else ytm_home()
+        elif p == "/ui/browseContext" and g("service") == "YTM": x = ALBUM
+        elif p == "/ui/BrowseObjects": x = VIEWALL
+        elif p == "/ui/action":
+            ytm_set_filter(g("Cfilter")); x = "<ok/>"
+        elif p == "/ui/prf":
+            iu = up.urlparse(prf_target(u.query))
+            iqs = up.parse_qs(iu.query, keep_blank_values=True)
+            if iu.path == "/Add": apply_add(iqs); x = "<addsong/>"
+            elif iu.path == "/Load": apply_load(iqs); x = "<loaded><entries>%d</entries></loaded>" % len(Q)
+            else: x = "<ok/>"
+        elif p == "/Search" and g("service") == "YTM":   # shape bluplay asks for; not seen in the capture
+            expr = (g("expr") or "").lower()
+            if "tatry" in expr:
+                x = '<browse service="YTM"><item text=%s type="track" playURL=%s/></browse>' % (
+                    qa("Tatry we mgle"), qa("/Add?playnow=1&file=YTM:tracks/DYrByNjvhXQ"))
+            else: x = '<browse service="YTM"></browse>'
+        elif p == "/Action" and g("service") == "YTM" and "love" in qs:
+            LOVED.append(g("love") or ""); x = "<action><message>Saved to liked songs</message></action>"
         else:
             self.send_response(404); self.end_headers(); return
         b = ('<?xml version="1.0" encoding="UTF-8"?>' + x).encode()
