@@ -124,7 +124,21 @@ def search(k, q):
     return '<browse serviceName="Library" type="tracks">%s</browse>' % "".join(
         '<item text=%s title=%s type="track" playURL=%s contextMenuKey=%s/>' % (qa(t), qa(t), qa("/Add?playnow=1&file=" + up.quote(tfile(i, j))), qa("CMT:%d:%d" % (i, j)))
         for i, a in enumerate(ALBUMS) for j, t in enumerate(a["tracks"]) if q in t.lower())
+def qobuz_search(k, q=""):
+    q = (q or "").lower()
+    if k == "Qobuz:Search":
+        return ('<browse serviceName="Qobuz" searchKey="Qobuz:Search" type="menu">'
+                '<item browseKey="Qobuz:Artist" text="Artists" type="link"/>'
+                '<item browseKey="Qobuz:Album" text="Albums" type="link"/>'
+                '<item browseKey="Qobuz:Song" text="Songs" type="link"/>'
+                '<item browseKey="Qobuz:Playlist" text="Playlists" type="link"/></browse>')
+    if k == "Qobuz:Song":
+        if q and "nope" in q: return '<browse serviceName="Qobuz" type="tracks"></browse>'
+        return ('<browse serviceName="Qobuz" type="tracks">'
+                '<item text="Example Song" type="track" playURL="/Add?playnow=1&amp;file=Qobuz:tracks/song001"/></browse>')
+    return '<browse serviceName="Qobuz"></browse>'
 def browse(k, q=""):
+    if k == "Qobuz:Search" or k.startswith("Qobuz:"): return qobuz_search(k, q)
     if k == "LocalMusic:Search" or k.startswith(("LocalMusic:Artist/", "LocalMusic:Album/", "LocalMusic:Song/")): return search(k, q)
     if k == "LocalMusic:":
         return ('<browse serviceName="Library" searchKey="LocalMusic:Search"><item browseKey="LocalMusic:bySection:Artist/x" text="Artists" type="link"/>'
@@ -222,7 +236,10 @@ def apply_add(qs):
         i = int(g("album"))
         for j, t in enumerate(ALBUMS[i]["tracks"]): Q.append(dict(t=t, a=ALBUMS[i]["a"], b=ALBUMS[i]["n"], f=tfile(i, j)))
     elif g("albumid"):
-        Q.append(dict(t="тихий океан 2025", a="неаринаменя", b="Album", f="YTM:tracks/ie1mal-mjus"))
+        if g("service") == "Qobuz":
+            Q.append(dict(t="Example Album", a="Test Artist", b="Album", f="Qobuz:album/" + (g("albumid") or "")))
+        else:
+            Q.append(dict(t="тихий океан 2025", a="неаринаменя", b="Album", f="YTM:tracks/ie1mal-mjus"))
     if g("playnow") == "1" and Q: S["song"] = len(Q) - 1; S["state"] = "play"; setpos(0)
     S["pid"] += 1; bump()
 def apply_load(qs):
@@ -279,6 +296,43 @@ ALBUM = ('<screen id="screen-YTM-Album" service="YTM" navigationTitle="YouTube M
          '<button text="Shuffle"><action type="player-link" URI="/Add?albumid=releases/OLAK&amp;playnow=1&amp;service=YTM&amp;shuffle=1&amp;where=nextAlbum"/></button>'
          '</header><list><item track="1" title="тихий океан 2025" duration="3:55">'
          '<action type="player-link" URI="/Add?playnow=1&amp;file=YTM:tracks/ie1mal-mjus"/></item></list></screen>')
+QOBUZ = ('<screen id="screen-Qobuz" service="Qobuz" navigationTitle="Qobuz">'
+         '<row id="Qobuz-0" title="New Albums" scrollable="true">'
+         '<action type="browse" URI="/ui/BrowseObjects?service=Qobuz&amp;title=New+Albums&amp;type=Album&amp;url=%2FAlbums%3Fservice%3DQobuz" resultType="screen"/>'
+         '<menuAction text="View All"><action type="browse" URI="/ui/BrowseObjects?service=Qobuz&amp;title=New+Albums&amp;type=Album&amp;url=%2FAlbums%3Fservice%3DQobuz" resultType="screen"/></menuAction>'
+         '<largeThumbnail title="Example Album" subTitle="Test Artist">'
+         '<action type="context-browse" URI="/Albums?service=Qobuz&amp;albumid=album001" resultType="Album" title="Example Album" service="Qobuz"/>'
+         '<playAction type="player-link" URI="/Add?playnow=1&amp;service=Qobuz&amp;albumid=album001"/>'
+         '</largeThumbnail></row>'
+         '<row title="Favourites"><action type="browse" URI="/ui/browseMenuGroup?menuGroupId=Qobuz-Favourites&amp;service=Qobuz&amp;title=Favourites" resultType="screen"/></row>'
+         '</screen>')
+QOBUZ_OBJECTS = ('<screen id="screen-Qobuz-Objects" service="Qobuz" navigationTitle="New Albums"><list>'
+                 '<item title="Example Album" subTitle="Test Artist">'
+                 '<action type="context-browse" resultType="Album" service="Qobuz" URI="/Albums?service=Qobuz&amp;albumid=album001"/></item>'
+                 '</list></screen>')
+QOBUZ_ALBUM = ('<screen id="screen-Qobuz-Album" service="Qobuz" navigationTitle="Qobuz">'
+               '<header title="Example Album" subTitle="Test Artist">'
+               '<button text="Play all"><action type="player-link" URI="/Add?playnow=1&amp;service=Qobuz&amp;albumid=album001&amp;shuffle=0"/></button>'
+               '<button text="Shuffle"><action type="player-link" URI="/Add?playnow=1&amp;service=Qobuz&amp;albumid=album001&amp;shuffle=1"/></button>'
+               '</header><list><item track="1" title="Example Song" duration="3:00">'
+               '<action type="player-link" URI="/Add?playnow=1&amp;file=Qobuz:tracks/song001"/></item></list></screen>')
+TUNEIN = ('<screen id="screen-TuneIn" service="TuneIn" navigationTitle="TuneIn"><list id="TuneIn">'
+          '<item title="For You"><action type="browse" resultType="screen" URI="/ui/BrowseObjects?type=BrowseMenu&amp;service=TuneIn&amp;title=For+You&amp;url=presets"/></item>'
+          '<item title="Favorites"><action type="browse" resultType="screen" URI="/ui/BrowseObjects?type=BrowseMenu&amp;service=TuneIn&amp;title=Favorites&amp;url=presets"/></item>'
+          '</list></screen>')
+TUNEIN_OBJECTS = ('<screen id="screen-TuneIn-Objects" service="TuneIn" navigationTitle="For You"><list>'
+                  '<item title="Example Station"><action type="player-link" URI="/Play?url=TuneIn:s1&amp;title1=Example+Station"/></item>'
+                  '</list></screen>')
+AIRABLE = ('<screen id="screen-Airable" service="Airable" navigationTitle="Radio"><list id="Airable">'
+           '<item title="Most popular stations"><action type="browse" resultType="screen" URI="/ui/BrowseObjects?type=BrowseMenu&amp;service=Airable&amp;title=Most+popular+stations&amp;url=popular"/></item>'
+           '</list></screen>')
+AIRABLE_OBJECTS = ('<screen id="screen-Airable-Objects" service="Airable" navigationTitle="Most popular stations"><list>'
+                   '<item title="Example Radio"><action type="player-link" URI="/Play?url=Airable:station1&amp;title1=Example+Radio"/></item>'
+                   '</list></screen>')
+RADIOPARADISE = ('<screen id="screen-RadioParadise" service="RadioParadise" navigationTitle="Radio Paradise"><list id="RadioParadise-20">'
+                 '<item title="The Main Mix"><action type="player-link" URI="/Play?url=RadioParadise:/0:20/The+Main+Mix&amp;title1=The+Main+Mix"/></item>'
+                 '<item title="Mellow Mix"><action type="player-link" URI="/Play?url=RadioParadise:/1:20/Mellow+Mix&amp;title1=Mellow+Mix"/></item>'
+                 '</list></screen>')
 PLAYLIST = ('<screen id="screen-YTM-Playlist" service="YTM" navigationTitle="YouTube Music">'
             '<header title="Refleksjon og sjelefred" subTitle="A mix of songs">'
             '<button text="Play all"><action type="player-link" URI="/Load?service=YTM&amp;name=Refleksjon&amp;id=YTM:mix:playlists/RD1"/></button>'
@@ -380,7 +434,10 @@ class H(http.server.BaseHTTPRequestHandler):
         elif p == "/Add":
             apply_add(qs); x = "<addsong/>"
         elif p == "/Play":
-            if "seek" in qs: setpos(float(g("seek")))
+            if "url" in qs:
+                Q[:] = [dict(t=g("title1") or g("url") or "Radio", a="Radio", b="", f=g("url") or "")]
+                S["song"] = 0; S["state"] = "play"; setpos(0); S["pid"] += 1
+            elif "seek" in qs: setpos(float(g("seek")))
             elif "id" in qs: S["song"] = int(g("id")); setpos(0)
             else: setpos(secs())
             S["state"] = "play"; bump(); x = "<state>play</state>"
@@ -420,15 +477,45 @@ class H(http.server.BaseHTTPRequestHandler):
             setpos(0); bump(); x = "<id>%d</id>" % S["song"]
         elif p == "/Back": setpos(0); bump(); x = "<id>%d</id>" % S["song"]
         elif p == "/Services":
-            ytm = '<service name="YTM" displayname="YouTube Music" type="CloudService"/>' if YTM["on"] else ""
-            x = '<services>%s<service name="LocalMusic" displayname="Library" type="LocalMusic"/></services>' % ytm
-        elif p == "/ui/browseMenuGroup" and g("service") == "YTM":
-            x = FAV if g("menuGroupId") == "YTM-Favourites" else ytm_home()
-        elif p == "/ui/browseContext" and g("service") == "YTM":
-            x = PLAYLIST if (g("type") or "").lower() == "playlist" else ALBUM
-        elif p == "/ui/BrowseObjects": x = VIEWALL
-        elif p == "/Albums" and g("service") == "YTM":
-            x = '<albums service="YTM"><album title="Quiet Ocean"/></albums>'
+            ytm = ('<service name="YTM" displayname="YouTube Music" type="CloudService">'
+                   '<menu><search prompt="Search YouTube Music..." parameterName="expr">'
+                   '<menuGroup><menuEntry displayName="Top Results"><browseRequest url="/RadioBrowse"/></menuEntry></menuGroup>'
+                   '</search></menu></service>') if YTM["on"] else ""
+            x = ('<services schemaVersion="36">'
+                 '<service name="BluOS" displayname="BluOS" type="BluOSPlaylists"/>'
+                 '<service name="Capture" displayname="Capture" type="AudioInputs"/>'
+                 '<service name="Alarms" displayname="Alarms" type="Alarms"/>'
+                 '<service name="LocalMusic" displayname="Library" type="LocalMusic">'
+                 '<search prompt="Search..." parameterName="expr"><browseRequest url="/library/v1/Search"/></search></service>'
+                 '<service name="TuneIn" displayname="TuneIn" type="RadioService">'
+                 '<search prompt="Search stations, shows, podcasts" parameterName="expr"><browseRequest url="/RadioBrowse"/></search></service>'
+                 '<service name="Qobuz" displayname="Qobuz" type="CloudService">'
+                 '<search prompt="Search Qobuz..." parameterName="expr"><menuGroup></menuGroup><browseRequest url="/Search"/></search></service>'
+                 '<service name="Airable" displayname="Radio" type="RadioService">'
+                 '<search prompt="Search stations and podcasts" parameterName="expr"><menuGroup></menuGroup></search></service>'
+                 '<service name="RadioParadise" displayname="Radio Paradise" type="RadioService"/>'
+                 '%s</services>') % ytm
+        elif p == "/ui/browseMenuGroup":
+            svc = g("service")
+            if svc == "YTM": x = FAV if g("menuGroupId") == "YTM-Favourites" else ytm_home()
+            elif svc == "Qobuz": x = QOBUZ
+            elif svc == "TuneIn": x = TUNEIN
+            elif svc == "Airable": x = AIRABLE
+            elif svc == "RadioParadise": x = RADIOPARADISE
+            else: x = '<error><detail>service not available</detail></error>'
+        elif p == "/ui/browseContext":
+            typ = (g("type") or "").lower()
+            if typ == "playlist": x = PLAYLIST
+            elif g("service") == "Qobuz": x = QOBUZ_ALBUM
+            else: x = ALBUM
+        elif p == "/ui/BrowseObjects":
+            svc = g("service")
+            if svc == "Qobuz": x = QOBUZ_OBJECTS
+            elif svc == "TuneIn": x = TUNEIN_OBJECTS
+            elif svc == "Airable": x = AIRABLE_OBJECTS
+            else: x = VIEWALL
+        elif p == "/Albums" and g("service") in ("YTM", "Qobuz"):
+            x = '<albums service="%s"><album title="Example"/></albums>' % g("service")
         elif p == "/ui/action":
             ytm_set_filter(g("Cfilter")); x = "<ok/>"
         elif p == "/ui/prf":
@@ -437,12 +524,29 @@ class H(http.server.BaseHTTPRequestHandler):
             if iu.path == "/Add": apply_add(iqs); x = "<addsong/>"
             elif iu.path == "/Load": apply_load(iqs); x = "<loaded><entries>%d</entries></loaded>" % len(Q)
             else: x = "<ok/>"
-        elif p == "/Search" and g("service") == "YTM":   # shape bluplay asks for; not seen in the capture
-            expr = (g("expr") or "").lower()
-            if "tatry" in expr:
-                x = '<browse service="YTM"><item text=%s type="track" playURL=%s/></browse>' % (
-                    qa("Tatry we mgle"), qa("/Add?playnow=1&file=YTM:tracks/DYrByNjvhXQ"))
-            else: x = '<browse service="YTM"></browse>'
+        elif p == "/RadioBrowse":
+            svc, expr = g("service") or "", (g("expr") or "").lower()
+            if svc == "YTM":
+                if "tatry" in expr:
+                    x = ('<radiotime service="YTM"><item text="Tatry we mgle" type="audio" subtext="Speed dial" '
+                         'filename="YTM:tracks/DYrByNjvhXQ"/></radiotime>')
+                else:
+                    x = '<radiotime service="YTM"></radiotime>'
+            elif svc == "TuneIn":
+                if expr:
+                    x = ('<radiotime service="TuneIn">'
+                         '<item text="Stations" type="link" URL="https%3A%2F%2Fexample.invalid%2Fstations"/>'
+                         '<item text="News Radio" type="audio" URL="TuneIn%3As1" subtext="Example"/></radiotime>')
+                else:
+                    x = '<radiotime service="TuneIn"></radiotime>'
+            elif svc == "Airable":
+                x = ('<radiotime service="Airable"><item text="Stations" type="link" URL="https%3A%2F%2Fexample.invalid%2Fjazz" key="stations"/>'
+                     '<item text="Jazz Radio" type="audio" URL="Airable%3Astation1"/></radiotime>')
+            else:
+                x = '<radiotime service="%s"></radiotime>' % escape(svc)
+        elif p == "/Search":
+            # Live firmware 4.18.26 answers 404 here for Qobuz, Airable and YTM.
+            self.reply("404 page not found\n", 404); return
         elif p == "/Action" and g("service") == "YTM" and "love" in qs:
             LOVED.append(g("love") or ""); x = "<action><message>Saved to liked songs</message></action>"
         else:

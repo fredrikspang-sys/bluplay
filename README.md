@@ -1,6 +1,6 @@
 # bluplay
 
-**A minimalistic terminal music player for BluOS streamers — browse your local music library by folder/album, play YouTube Music when the player is signed in, and manage the play queue. No other streaming services, no radio, no settings menus.**
+**A minimalistic terminal music player for BluOS streamers — browse your local music library by folder/album, play the streaming services the player is signed in to (YouTube Music, Qobuz, TuneIn, Radio Paradise, …), and manage the play queue. No settings menus.**
 
 bluplay is a small, dependency-free C program that talks to a BluOS player (Bluesound, NAD, ...) over its
 HTTP API on your LAN. It is aimed at people who keep their music as files on a NAS or network share that
@@ -207,12 +207,15 @@ add or remove that player; any other key closes the list. The player bluplay con
 (BluOS `/AddSlave` and `/RemoveSlave`), so playback, queue and volume commands go to it and the grouped
 players follow. From a shell: `bluplay --group IP[:PORT]` and `bluplay --ungroup IP[:PORT]`.
 
-## YouTube Music
+## Streaming services
 
-When the player exposes YouTube Music (the YTM service, only while signed in), the library root has a
-**YouTube Music** entry. Enter opens a screen, plays a track, or applies a filter chip; `a` queues, `A` plays
-now, `h` goes back, and `f` searches with `GET /Search?service=YTM&expr=` (not in the capture; unconfirmed on
-a real player). Otherwise the root shows **Sign in to YouTube Music** and the URL
+The library root lists every cloud or radio service the player reports in `/Services` (YouTube Music, Qobuz,
+TuneIn, Radio Paradise, and others once they are signed in or enabled on the player). Enter opens that
+service's home (`/ui/browseMenuGroup?service=…`); shelves, albums and playlists open the same way as YouTube
+Music; Enter plays a track or station, `a` queues, `A` plays now, `h` goes back, and `f` searches the current
+service when it offers search (YouTube Music uses Top Results; Radio Paradise has no search).
+
+If YouTube Music is not signed in, the root shows **Sign in to YouTube Music** and the URL
 `http://<player>/credentials?service=YTM&noheader=1&schemaVersion=36` (open it in a browser; Esc
 cancels; the same page signs out). `F` loves the playing track when `/Status` offers it. `bluplay --ytm-login` starts a short-lived listener, prints a LAN URL and QR, and waits until the player is signed in (open the URL on a phone on the same Wi-Fi; the BluOS app is not required). After Google, the phone may say it cannot open a link — that is expected, and the player is already signed in. If already signed in, `--ytm-login` only says so. The QR needs a fairly large terminal.
 
@@ -283,7 +286,7 @@ expected to work, but have not been tested. Reports are welcome.
 
 ## Limitations
 
-- Local library and YouTube Music (sign-in happens in a browser, on the player). No other streaming services, internet radio or player settings (presets can only be played, with `P`).
+- Local library plus the streaming services the player is signed in to (YouTube Music sign-in happens in a browser, on the player). No player settings (presets can only be played, with `P`).
 - IPv4 only.
 - Grouping is basic: the player bluplay controls is always the group master, and at most 9 other players are listed.
 - Some modern terminal emoji/wide characters may be measured incorrectly (bluplay has its own small
