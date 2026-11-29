@@ -279,7 +279,7 @@ static void build_req(Buf *rq, const char *path) {
     bprintf(rq, "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: bluplay/%s\r\nAccept: */*\r\nConnection: close\r\n\r\n", path, HOST, BLUPLAY_VERSION);
 }
 static int HSTATUS;
-static char HLOC[600];   /* Location: of the last response ("" if none) */
+static char HLOC[4096];   /* Location: of the last response ("" if none) */
 static void wipe(void *p, size_t n) { volatile unsigned char *v = p; while (n--) *v++ = 0; }   /* request buffers that held a password */
 #define MAX_RESP (64u << 20)      /* cap on player responses (memory) */
 #define MAX_POLL_RESP (4u << 20)
@@ -1976,29 +1976,189 @@ static int ytm_present(void) {   /* 1 signed in, 0 not, -1 error. Signed in <=> 
     }
     bfree(&b); return on;
 }
+static int ytm_web_port(void) {
+    const char *e = getenv("BLUPLAY_WEB_PORT"); char *pe;
+    if (e && *e) { long v = strtol(e, &pe, 10); if (pe != e && !*pe && v > 0 && v <= 65535) return (int)v; }
+    return 80;
+}
+/* one percent-decode; '+' stays '+'. 0 ok, -1 overflow or bad % sequence */
+static int urldec(const char *s, char *out, size_t cap) {
+    size_t n = 0;
+    while (*s) {
+        int c;
+        if (s[0] == '%' && (c = hexval((unsigned char)s[1])) >= 0) {
+            int d = hexval((unsigned char)s[2]); if (d < 0) return -1;
+            c = (c << 4) | d; s += 3;
+        } else { c = (unsigned char)*s++; }
+        if (n + 1 >= cap) return -1;
+        out[n++] = (char)c;
+    }
+    out[n] = 0; return 0;
+}
+/* Location: sovi://redirect?href=<urlencoded https URL>&external=1  -> decoded href */
+static int sovi_google(const char *loc, char *out, size_t cap) {
+    if (strncmp(loc, "sovi://redirect?", 16) != 0) return -1;
+    const char *h = strstr(loc, "href="); if (!h) return -1;
+    h += 5; size_t n = strcspn(h, "&");
+    char enc[4096]; if (n == 0 || n >= sizeof enc) return -1;
+    memcpy(enc, h, n); enc[n] = 0;
+    if (urldec(enc, out, cap) < 0) return -1;
+    if (strncmp(out, "https://", 8) && strncmp(out, "http://", 7)) return -1;
+    for (const char *p = out; *p; p++) if (*p == '\r' || *p == '\n') return -1;
+    return 0;
+}
+static char ytm_google[4096], ytm_page[160];
+static int ytm_lfd = -1;
+static int ytm_lan_ip(char *ip, size_t cap) {
+    int inp, fd = tcp_start(&inp);
+    if (fd < 0) return fail("socket/connect: %s", strerror(errno));
+    if (inp) {
+        int w = wait_fd(fd, POLLOUT, mono() + 4);
+        if (w <= 0) { close(fd); return fail(w == 0 ? "timeout (connect)" : "interrupted"); }
+        int e = 0; socklen_t l = sizeof e; getsockopt(fd, SOL_SOCKET, SO_ERROR, &e, &l);
+        if (e) { close(fd); return fail("connect: %s", strerror(e)); }
+    }
+    struct sockaddr_in a; socklen_t n = sizeof a;
+    int r = getsockname(fd, (struct sockaddr *)&a, &n); close(fd);
+    if (r < 0 || !inet_ntop(AF_INET, &a.sin_addr, ip, (socklen_t)cap)) return fail("cannot find a LAN address");
+    return 0;
+}
+static void ytm_login_stop(void) {
+    if (ytm_lfd >= 0) { close(ytm_lfd); ytm_lfd = -1; }
+    wipe(ytm_google, sizeof ytm_google); ytm_page[0] = 0;
+}
+/* POST login=Login to the player's port-80 credentials page (not a token exchange).
+   The 303 Location is sovi://redirect?href=<Google auth URL>. We never follow it. */
+static int ytm_start_oauth(void) {
+    int port = ytm_web_port();
+    struct sockaddr_in sa = SA; sa.sin_port = htons((unsigned short)port);
+    char ip[INET_ADDRSTRLEN], hh[64];
+    inet_ntop(AF_INET, &SA.sin_addr, ip, sizeof ip);
+    xsnprintf(hh, sizeof hh, "%s:%d", ip, port);
+    const char *form = "noheader=1&schemaVersion=36&user=&password=&captchaguess=&captchaid=&hasroomname=&playnum=1&service=YTM&login=Login";
+    Buf b = {0};
+    int r = http_do(&sa, hh, "/credentials", form, 8, &b); bfree(&b);
+    if (r < 0) return -1;
+    if ((HSTATUS != 303 && HSTATUS != 302 && HSTATUS != 301) || !HLOC[0] || sovi_google(HLOC, ytm_google, sizeof ytm_google) < 0) {
+        wipe(HLOC, sizeof HLOC); return fail("unexpected response from the player's sign-in page");
+    }
+    wipe(HLOC, sizeof HLOC); return 0;
+}
+static int ytm_listen_open(void) {
+    char ip[INET_ADDRSTRLEN];
+    if (ytm_lan_ip(ip, sizeof ip) < 0) return -1;
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return fail("socket: %s", strerror(errno));
+    int one = 1; setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    set_nb(fd);
+    struct sockaddr_in a; memset(&a, 0, sizeof a);
+    a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_ANY); a.sin_port = 0;
+    if (bind(fd, (struct sockaddr *)&a, sizeof a) < 0 || listen(fd, 8) < 0) {
+        int e = errno; close(fd); return fail("listen: %s", strerror(e));
+    }
+    socklen_t n = sizeof a;
+    if (getsockname(fd, (struct sockaddr *)&a, &n) < 0) { close(fd); return fail("getsockname: %s", strerror(errno)); }
+    ytm_lfd = fd;
+    xsnprintf(ytm_page, sizeof ytm_page, "http://%s:%d/", ip, ntohs(a.sin_port));
+    return 0;
+}
+static int ytm_login_begin(void) {
+    if (ytm_start_oauth() < 0) return -1;
+    if (ytm_listen_open() < 0) { wipe(ytm_google, sizeof ytm_google); return -1; }
+    return 0;
+}
+static void ytm_sendall(int fd, const char *p, size_t n) {
+    double dl = mono() + 2;
+    while (n) {
+        if (wait_fd(fd, POLLOUT, dl) <= 0) return;
+        ssize_t k = send(fd, p, n, 0);
+        if (k > 0) { p += (size_t)k; n -= (size_t)k; continue; }
+        if (k < 0 && (errno == EAGAIN || errno == EINTR)) continue;
+        return;
+    }
+}
+/* One connection: GET / 302s to the Google auth URL. The player (not us) receives
+   Google's code at /oauth2Redirect/YTM; sovi:// afterwards is only a UI hand-off. */
+static void ytm_listen_serve(void) {
+    if (ytm_lfd < 0 || !ytm_google[0]) return;
+    struct sockaddr_in p; socklen_t n = sizeof p;
+    int c = accept(ytm_lfd, (struct sockaddr *)&p, &n);
+    if (c < 0) return;
+    set_nb(c);
+    char req[2048]; size_t have = 0; double dl = mono() + 2;
+    while (have < sizeof req - 1) {
+        if (wait_fd(c, POLLIN, dl) <= 0) break;
+        ssize_t k = read(c, req + have, sizeof req - 1 - have);
+        if (k > 0) { have += (size_t)k; req[have] = 0; if (strstr(req, "\r\n\r\n")) break; continue; }
+        if (k == 0) break;
+        if (errno != EAGAIN && errno != EINTR) break;
+    }
+    int fav = have && (strncmp(req, "GET /favicon", 12) == 0);
+    if (!have || fav || strncmp(req, "GET /", 5) != 0) {
+        const char *h = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        ytm_sendall(c, h, strlen(h)); close(c); return;
+    }
+    char href[8192], *h = href;
+    for (const char *s = ytm_google; *s && h < href + sizeof href - 8; s++) {
+        if (*s == '&') { memcpy(h, "&amp;", 5); h += 5; }
+        else if (*s == '"') { memcpy(h, "&quot;", 6); h += 6; }
+        else if (*s == '<') { memcpy(h, "&lt;", 4); h += 4; }
+        else *h++ = *s;
+    }
+    *h = 0;
+    char body[8192];
+    int bl = snprintf(body, sizeof body,
+        "<!DOCTYPE html><html><head><meta charset=utf-8>"
+        "<meta name=viewport content=\"width=device-width,initial-scale=1\">"
+        "<title>YouTube Music</title></head><body>"
+        "<p><a href=\"%s\">Continue to Google</a></p>"
+        "<p>After Google, the phone may say it cannot open a link. That is OK "
+        "&mdash; the player is already signed in. You can close this tab.</p>"
+        "</body></html>", href);
+    if (bl < 0 || bl >= (int)sizeof body) { close(c); return; }
+    char head[512 + 4096];
+    int hl = snprintf(head, sizeof head,
+        "HTTP/1.1 302 Found\r\nLocation: %s\r\nContent-Type: text/html; charset=utf-8\r\n"
+        "Cache-Control: no-store\r\nConnection: close\r\nContent-Length: %d\r\n\r\n",
+        ytm_google, bl);
+    if (hl > 0 && hl < (int)sizeof head) { ytm_sendall(c, head, (size_t)hl); ytm_sendall(c, body, (size_t)bl); }
+    close(c);
+}
+static void ytm_print_qr(const char *url) {
+    if (!isatty(1) || !qr_prepare(url)) return;
+    struct winsize ws; int side = qr_n + 8;
+    if (ioctl(1, TIOCGWINSZ, &ws) == 0 && ws.ws_col >= side * 2 && ws.ws_row >= side + 2) qr_print();
+}
 static int ytm_login_cli(void) {
     int y = ytm_present();
     if (y < 0) { fprintf(stderr, "Error: %s\n", ERR); return 1; }
     if (y) { printf("YouTube Music is already signed in.\n"); fflush(stdout); return 0; }
-    char url[400]; ytm_cred_url(url, sizeof url);
-    printf("%s\n", url); fflush(stdout);   /* first line stays the URL, so a pipe stays a URL */
-    if (isatty(1) && qr_prepare(url)) {
-        struct winsize ws;
-        int side = qr_n + 8;
-        if (ioctl(1, TIOCGWINSZ, &ws) == 0 && ws.ws_col >= side * 2 && ws.ws_row >= side + 2) qr_print();
-    }
-    printf("Waiting for YouTube Music (open the URL in a browser, Ctrl-C to stop)...\n"); fflush(stdout);
-    double end = mono() + 180;
+    if (ytm_login_begin() < 0) { fprintf(stderr, "Error: %s\n", ERR); return 1; }
+    printf("%s\n", ytm_page); fflush(stdout);   /* first line is the short LAN URL, so a pipe stays a URL */
+    printf("Open this on your phone (same Wi-Fi). After Google, a 'cannot open' message is OK \xe2\x80\x94 the player is already signed in.\n");
+    ytm_print_qr(ytm_page);
+    printf("Waiting for YouTube Music (Ctrl-C to stop)...\n"); fflush(stdout);
+    double end = mono() + 300, next = 0;
+    int rc = 1;
     while (mono() < end) {
-        if (got_sig) return 1;
-        struct pollfd dummy; memset(&dummy, 0, sizeof dummy); dummy.fd = -1;
-        xpoll(&dummy, 0, 2000);
-        if (got_sig) return 1;
-        y = ytm_present();
-        if (y < 0) { fprintf(stderr, "Error: %s\n", ERR); return 1; }
-        if (y) { printf("YouTube Music signed in.\n"); fflush(stdout); return 0; }
+        if (got_sig) break;
+        if (mono() >= next) {
+            y = ytm_present();
+            if (y < 0) break;
+            if (y) { printf("YouTube Music signed in.\n"); fflush(stdout); rc = 0; break; }
+            next = mono() + 2;
+        }
+        struct pollfd pf; memset(&pf, 0, sizeof pf); pf.fd = ytm_lfd; pf.events = POLLIN;
+        double rem = next - mono(); if (rem < 0.05) rem = 0.05; if (rem > 0.2) rem = 0.2;
+        if (end - mono() < rem) rem = end - mono();
+        if (rem < 0) rem = 0;
+        xpoll(&pf, 1, (int)(rem * 1000) + 1);
+        if (got_sig) break;
+        if (pf.revents & POLLIN) ytm_listen_serve();
     }
-    fprintf(stderr, "Timed out waiting for YouTube Music.\n"); return 1;
+    if (rc && !got_sig && y < 0) fprintf(stderr, "Error: %s\n", ERR);
+    else if (rc && !got_sig) fprintf(stderr, "Timed out waiting for YouTube Music.\n");
+    ytm_login_stop(); return rc;
 }
 static void ytm_emit_card(Items *out, int kind, int selected, char *text, char *text2, char *browse, char *play, char *track,
                           int in_row, const char *row_title, int *hdr_done, int *row_card) {
@@ -2206,26 +2366,35 @@ static int open_ytm(const char *path, const char *title) {
 }
 static int ytm_login_ui(int want_on) {   /* 1 = reached want_on, 0 = cancel/timeout, -1 = quit. Polls only while this line is up. */
     char url[400], line[520];
-    ytm_cred_url(url, sizeof url);
-    xsnprintf(line, sizeof line, "%s  %s", want_on ? "Sign in (Esc cancels):" : "Sign out (Esc cancels):", url);
+    if (want_on) {
+        if (ytm_login_begin() < 0) { say("%s", ERR); return 0; }
+        xsnprintf(line, sizeof line, "Sign in (Esc cancels): %s", ytm_page);
+        qr_show = qr_prepare(ytm_page);
+    } else {
+        ytm_cred_url(url, sizeof url);
+        xsnprintf(line, sizeof line, "Sign out (Esc cancels): %s", url);
+        qr_show = qr_prepare(url);
+    }
     foot_override = line; foot_attr = A_REV;
-    qr_show = qr_prepare(url);
-    double deadline = mono() + 180, next = mono();
+    double deadline = mono() + 300, next = mono();
+    int done = 0;
     for (;;) {
+        if (ytm_lfd >= 0) ytm_listen_serve();
         double now = mono();
         if (now >= next) {
             int y = ytm_present(); next = mono() + 2;
-            if (y >= 0 && y == want_on) { foot_override = NULL; qr_show = 0; return 1; }
+            if (y >= 0 && y == want_on) { done = 1; break; }
         }
-        if (mono() >= deadline) { foot_override = NULL; qr_show = 0; say("YouTube Music: timed out"); return 0; }
+        if (mono() >= deadline) { say("YouTube Music: timed out"); break; }
         draw();
         double left = (next < deadline ? next : deadline) - mono();
-        int wait = (int)(left * 1000); if (wait < 50) wait = 50; if (wait > 2000) wait = 2000;
+        int wait = (int)(left * 1000); if (wait < 50) wait = 50; if (wait > 200) wait = 200;
         int k = read_key(wait);
-        if (got_sig || k == 'q' || k == 3) { foot_override = NULL; qr_show = 0; return -1; }
+        if (got_sig || k == 'q' || k == 3) { done = -1; break; }
         if (got_winch) { got_winch = 0; continue; }
-        if (k == 27 || k == 'h' || k == 127 || k == 8 || k == K_LEFT) { foot_override = NULL; qr_show = 0; say("Cancelled"); return 0; }
+        if (k == 27 || k == 'h' || k == 127 || k == 8 || k == K_LEFT) { say("Cancelled"); break; }
     }
+    foot_override = NULL; qr_show = 0; ytm_login_stop(); return done;
 }
 static void ytm_auth_done(int want_on) {
     while (nstack > 1 && (stack[nstack - 1].ytm || stack[nstack - 1].ysearch)) { nstack--; level_free(&stack[nstack]); }
@@ -4432,7 +4601,7 @@ static void usage(FILE *o) {
           "      --queue                print the play queue and exit\n"
           "      --reindex              rescan the player's library and show progress\n"
           "      --shares               list the network shares the player indexes (N in the player manages them)\n"
-          "      --ytm-login            print the YouTube Music sign-in URL and QR, or say if already signed in\n"
+          "      --ytm-login            sign in to YouTube Music from a phone (no BluOS app), or say if already signed in\n"
           "      --qr TEXT              print TEXT as a QR code and exit\n"
           "      --seek [+|-]SECONDS    jump to that position in the current track (+/-: relative) and exit\n"
           "      --group IP[:PORT]      add that player to this player's group (multi-room) and exit\n"
@@ -4442,7 +4611,7 @@ static void usage(FILE *o) {
           "  -h, --help                 this help\n\n"
           "environment: BLUPLAY_HOST, BLUPLAY_PORT, BLUPLAY_LIBRARY_ROOT, BLUPLAY_PLAYER_ROOT, BLUPLAY_SHARES,\n"
           "             BLUPLAY_DB_OFFSET, BLUPLAY_RANDOM, BLUPLAY_SHUFFLE, BLUPLAY_REPEAT, BLUPLAY_SLEEP_FADE,\n"
-          "             BLUPLAY_SLEEP_END, BLUPLAY_DISCOVERY, BLUPLAY_CONFIG\n"
+          "             BLUPLAY_SLEEP_END, BLUPLAY_DISCOVERY, BLUPLAY_WEB_PORT, BLUPLAY_CONFIG\n"
           "Command-line flags override the environment, which overrides the config file.\n"
           "Press ? inside the player for key bindings (e.g. m mute, S stop, z sleep timer, P presets, J/K move in queue).\n", o);
 }

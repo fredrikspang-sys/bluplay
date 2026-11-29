@@ -214,7 +214,7 @@ When the player exposes YouTube Music (the YTM service, only while signed in), t
 now, `h` goes back, and `f` searches with `GET /Search?service=YTM&expr=` (not in the capture; unconfirmed on
 a real player). Otherwise the root shows **Sign in to YouTube Music** and the URL
 `http://<player>/credentials?service=YTM&noheader=1&schemaVersion=36` (open it in a browser; Esc
-cancels; the same page signs out). `F` loves the playing track when `/Status` offers it. `bluplay --ytm-login` prints the URL and a QR code, then waits (the QR needs a fairly large terminal). If already signed in, it only says so.
+cancels; the same page signs out). `F` loves the playing track when `/Status` offers it. `bluplay --ytm-login` starts a short-lived listener, prints a LAN URL and QR, and waits until the player is signed in (open the URL on a phone on the same Wi-Fi; the BluOS app is not required). After Google, the phone may say it cannot open a link — that is expected, and the player is already signed in. If already signed in, `--ytm-login` only says so. The QR needs a fairly large terminal.
 
 ## Keybindings
 

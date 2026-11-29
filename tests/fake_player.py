@@ -305,6 +305,17 @@ class H(http.server.BaseHTTPRequestHandler):
             return self.reply("", 404)
         if role == WPORT:
             if p == "/sharecfg": return self.redirect(302, "/settings/library/networkShares?noheader=1")
+            if p == "/credentials":
+                html = ('<html><title>YouTube Music Authorization</title><form action="/credentials" method="POST">'
+                        '<input type="hidden" name="service" value="YTM">'
+                        '<input type="submit" name="login" value="Login"/></form></html>')
+                b = html.encode(); self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b); return
+            if p == "/fake-google":
+                b = b"mock google sign-in"; self.send_response(200)
+                self.send_header("Content-Type", "text/plain"); self.send_header("Content-Length", str(len(b)))
+                self.end_headers(); self.wfile.write(b); return
             return self.reply("", 404)
         if p == "/Settings": return self.redirect(301, "http://127.0.0.1:%d%s" % (SPORT, self.path))
         if p == "/SyncStatus": x = '<SyncStatus name="Fake Player" modelName="FAKE">%s</SyncStatus>' % "".join('<slave id="%s" port="%s"/>' % s for s in sorted(GRP))
@@ -457,6 +468,10 @@ class H(http.server.BaseHTTPRequestHandler):
             gone = [k for k, v in form.items() if v == "on"]
             SHARES[:] = [x for x in SHARES if x not in gone]
             return self.redirect(302, "/sharecfg?noheader=1")
+        if role == WPORT and p == "/credentials" and form.get("login") == "Login" and form.get("service") == "YTM":
+            href = "http://127.0.0.1:%d/fake-google" % WPORT
+            loc = "sovi://redirect?href=%s&external=1" % up.quote(href, safe="")
+            return self.redirect(303, loc)
         return self.reply("", 404)
 
 class T(socketserver.ThreadingMixIn, http.server.HTTPServer):

@@ -47,7 +47,7 @@ for _ in range(100):
 
 def env(**kw):
     e = {k: v for k, v in os.environ.items() if not k.startswith("BLUPLAY_") and k not in ("XDG_CONFIG_HOME", "XDG_CACHE_HOME")}
-    e.update(HOME=TMP, LANG="C.UTF-8", LC_ALL="C.UTF-8", ASAN_OPTIONS="detect_leaks=0", BLUPLAY_MDNS_ADDR="127.0.0.1:%d" % DEAD, BLUPLAY_LSDP_ADDR="127.0.0.1:%d" % LDEAD)
+    e.update(HOME=TMP, LANG="C.UTF-8", LC_ALL="C.UTF-8", ASAN_OPTIONS="detect_leaks=0", BLUPLAY_MDNS_ADDR="127.0.0.1:%d" % DEAD, BLUPLAY_LSDP_ADDR="127.0.0.1:%d" % LDEAD, BLUPLAY_WEB_PORT=str(WPORT))
     e.update(kw); return e
 def run(args, timeout=20, **kw):
     p = subprocess.run([BIN] + args, env=env(**kw), stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout)
@@ -122,9 +122,11 @@ try:
         return data.decode("utf-8", "replace"), code
     srv("/_x?ytm=0")
     wide, wc = pty_out(["--ytm-login", "--host", HOSTARG], 50, 100)
-    ok("--ytm-login on a tty prints the URL then a QR", wide.splitlines()[0] == YTMURL and "\033[40m" in wide and "\033[107m" in wide and "  " in wide and "\u2588" not in wide and "already signed in" not in wide and "Waiting" in wide, (wc, wide[:200]))
+    wurl = wide.splitlines()[0] if wide.strip() else ""
+    ok("--ytm-login on a tty prints the LAN URL then a QR", wurl.startswith("http://127.0.0.1:") and "credentials?" not in wurl and "\033[40m" in wide and "\033[107m" in wide and "YouTube Music is already signed in" not in wide and "Waiting" in wide, (wc, wide[:240]))
     narrow, nc = pty_out(["--ytm-login", "--host", HOSTARG], 10, 40)
-    ok("--ytm-login on a tiny tty prints only the URL", YTMURL in narrow and "\033[40m" not in narrow and "\033[107m" not in narrow and "already signed in" not in narrow and "Waiting" in narrow, (nc, narrow[:200]))
+    nurl = next((ln for ln in narrow.splitlines() if ln.startswith("http://")), "")
+    ok("--ytm-login on a tiny tty prints only the LAN URL", nurl.startswith("http://127.0.0.1:") and "credentials?" not in narrow and "\033[40m" not in narrow and "\033[107m" not in narrow and "YouTube Music is already signed in" not in narrow and "Waiting" in narrow, (nc, narrow[:240]))
     srv("/_x?ytm=1")
     signed, sc = pty_out(["--ytm-login", "--host", HOSTARG], 50, 100)
     ok("--ytm-login on a tty skips the URL and QR when already signed in", sc == 0 and signed.splitlines() == ["YouTube Music is already signed in."] and "\033[40m" not in signed and YTMURL not in signed, (sc, signed[:200]))
@@ -203,13 +205,36 @@ try:
         check_qr("QR v10 (unequal blocks)", "K" * 231, 10)
         check_qr("QR of the IPv4 sign-in URL", YTMURL, 4)
     srv("/_x?ytm=0")
+    log_before_login = open(logp).read() if os.path.exists(logp) else ""
     t_login = time.time()
     lp = subprocess.Popen([BIN, "--ytm-login", "--host", HOSTARG], env=env(), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    login_url = lp.stdout.readline(); login_wait = lp.stdout.readline()
+    login_out = ""
+    end_login = time.time() + 8
+    while time.time() < end_login and "Waiting" not in login_out:
+        line = lp.stdout.readline()
+        if not line: break
+        login_out += line
+    login_url = login_out.splitlines()[0] if login_out else ""
+    redir_ok = False
+    if login_url.startswith("http://127.0.0.1:"):
+        import http.client
+        try:
+            u = urllib.parse.urlparse(login_url)
+            conn = http.client.HTTPConnection(u.hostname, u.port or 80, timeout=3)
+            conn.request("GET", u.path or "/")
+            resp = conn.getresponse(); loc = resp.getheader("Location") or ""
+            redir_ok = resp.status in (301, 302, 303) and loc.endswith("/fake-google")
+            conn.close()
+        except Exception:
+            redir_ok = False
     srv("/_x?ytm=1")
     login_rest, login_err = lp.communicate(timeout=20)
-    ok("--ytm-login waits, then reports sign-in", lp.returncode == 0 and "credentials?service=YTM" in login_url and "Waiting" in login_wait
-       and "YouTube Music signed in." in (login_rest or "") and time.time() - t_login < 20, (lp.returncode, login_url, login_wait, login_rest, login_err))
+    log_after_login = open(logp).read() if os.path.exists(logp) else ""
+    posted = "POST /credentials" in log_after_login[len(log_before_login):]
+    ok("--ytm-login waits, then reports sign-in", lp.returncode == 0 and login_url.startswith("http://127.0.0.1:") and "credentials?" not in login_url
+       and "Waiting" in login_out and "YouTube Music signed in." in (login_rest or "") and time.time() - t_login < 20
+       and posted and redir_ok, (lp.returncode, login_url, login_out, login_rest, login_err, posted, redir_ok))
+    ok("--ytm-login listener 302s to the Google URL from sovi://redirect", redir_ok, (login_url, redir_ok))
     srv("/Add?playnow=1&file=" + urllib.parse.quote("YTM:tracks/DYrByNjvhXQ"))
     rc, out, err = run(["--status", "--host", HOSTARG])
     ok("--status shows a YTM title and AAC 256 kbps", rc == 0 and "Tatry we mgle" in out and "AAC 256 kbps" in out, (rc, out, err))
@@ -579,7 +604,7 @@ try:
         ok("UI: signed-out start", wt(lambda: "Alpha" in tx(), 10), tx()[:200])
         ky(b"h"); ok("UI: root offers sign-in", wt(lambda: "Sign in to YouTube Music" in tx(), 6), tx())
         ky(b"g"); ky(b"s"); ky(b"\r", 0.3)
-        ok("UI: sign-in shows the credentials URL", wt(lambda: "credentials?service=YTM" in tx(), 4), tx()[-160:])
+        ok("UI: sign-in shows the LAN listener URL", wt(lambda: "Sign in (Esc cancels): http://127.0.0.1:" in tx(), 4), tx()[-200:])
         def qr_paint():
             ndark = nquiet = 0; dark = quiet = None
             for y in range(len(sc.display)):
@@ -610,7 +635,7 @@ try:
                     c = sc.buffer[y][x]
                     if c.data == " " and c.bg in ("black", "brightwhite", "white"): return True
             return False
-        ok("UI: terminal too small for the QR shows the URL only", wt(lambda: "credentials?service=YTM" in tx(), 4) and not qr_bg(), tx()[-200:])
+        ok("UI: terminal too small for the QR shows the URL only", wt(lambda: "Sign in (Esc cancels): http://127.0.0.1:" in tx(), 4) and not qr_bg(), tx()[-200:])
         code, rw = quit(); ok("UI: tiny sign-in session quits cleanly", code == 0 and not BAD.search(rw), (code, BAD.search(rw)))
         srv("/_x?ytm=1")
 finally:
