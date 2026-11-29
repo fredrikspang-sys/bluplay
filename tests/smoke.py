@@ -93,8 +93,8 @@ try:
     srv("/_x?ytm=1")
     rc, out, err = run(["--ytm-login", "--host", HOSTARG])
     YTMURL = "http://127.0.0.1/credentials?service=YTM&noheader=1&schemaVersion=36&playnum=1"
-    ok("--ytm-login prints the sign-in URL when already signed in", rc == 0 and out.splitlines()[0] == YTMURL and "already signed in" in out, (rc, out, err))
-    ok("piped --ytm-login has no QR (stdout is not a tty)", "\u2580" not in out and "\u2584" not in out and "\u2588" not in out and "38;5;16" not in out, out[:200])
+    ok("--ytm-login when already signed in prints only that", rc == 0 and out == "YouTube Music is already signed in.\n" and err == "" and YTMURL not in out, (rc, out, err))
+    ok("piped --ytm-login has no QR when already signed in", "\u2580" not in out and "\u2584" not in out and "\u2588" not in out and "38;5;16" not in out, out[:200])
     def pty_out(args, nrows, ncols, timeout=8):   # winsize is set before exec, so the QR fit check cannot race
         master, slave = pty.openpty()
         fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", nrows, ncols, 0, 0))
@@ -120,10 +120,14 @@ try:
         code = p.wait(timeout=2)
         os.close(master)
         return data.decode("utf-8", "replace"), code
+    srv("/_x?ytm=0")
     wide, wc = pty_out(["--ytm-login", "--host", HOSTARG], 40, 100)
-    ok("--ytm-login on a tty prints the URL then a QR", wc == 0 and wide.splitlines()[0] == YTMURL and "\u2588" in wide and "\033[38;5;16;48;5;231m" in wide and "already signed in" in wide, (wc, wide[:120]))
+    ok("--ytm-login on a tty prints the URL then a QR", wide.splitlines()[0] == YTMURL and "\u2588" in wide and "\033[38;5;16;48;5;231m" in wide and "\033[38;5;16;48;5;16m" in wide and "already signed in" not in wide and "Waiting" in wide, (wc, wide[:200]))
     narrow, nc = pty_out(["--ytm-login", "--host", HOSTARG], 10, 40)
-    ok("--ytm-login on a tiny tty prints only the URL", nc == 0 and YTMURL in narrow and "\u2588" not in narrow and "\u2580" not in narrow and "already signed in" in narrow, (nc, narrow[:160]))
+    ok("--ytm-login on a tiny tty prints only the URL", YTMURL in narrow and "\u2588" not in narrow and "\u2580" not in narrow and "already signed in" not in narrow and "Waiting" in narrow, (nc, narrow[:200]))
+    srv("/_x?ytm=1")
+    signed, sc = pty_out(["--ytm-login", "--host", HOSTARG], 40, 100)
+    ok("--ytm-login on a tty skips the URL and QR when already signed in", sc == 0 and signed.splitlines() == ["YouTube Music is already signed in."] and "\u2588" not in signed and YTMURL not in signed, (sc, signed[:200]))
     logp = os.path.join(TMP, "req.log"); log_before = os.path.getsize(logp)
     rc, out, err = run(["--qr"])
     ok("--qr needs a value", rc == 2 and "needs a value" in err, (rc, err))
@@ -146,13 +150,9 @@ try:
         def qr_mods(text):
             rows = []
             for line in text.splitlines():
-                if "\033[38;5;16;48;5;231m" not in line: continue
-                body = line.split("m", 1)[1].split("\033", 1)[0]
-                bits = []; i = 0
-                while i < len(body):
-                    ch = body[i]
-                    if ch not in BLOCK: return None, None
-                    bits.append(BLOCK[ch]); i += 1
+                body = re.sub("\033\[[0-9;]*m", "", line)
+                if not body or any(ch not in BLOCK for ch in body): continue
+                bits = [BLOCK[ch] for ch in body]
                 rows.append(bits)
             if not rows: return None, None
             mods = []
@@ -580,8 +580,8 @@ try:
                         quiet = c
             return n, dark, quiet
         nblk, dark, quiet = qr_paint()
-        ok("UI: sign-in QR is black on white under the URL", nblk > 40 and dark is not None and dark.fg == "000000" and dark.bg == "ffffff"
-           and quiet is not None and quiet.bg == "ffffff" and quiet.fg == "000000", (nblk, getattr(dark, "fg", None), getattr(dark, "bg", None), getattr(quiet, "fg", None), getattr(quiet, "bg", None)))
+        ok("UI: sign-in QR is black modules on a white quiet zone", nblk > 40 and dark is not None and dark.fg == "000000" and dark.bg == "000000"
+           and quiet is not None and quiet.bg == "ffffff", (nblk, getattr(dark, "fg", None), getattr(dark, "bg", None), getattr(quiet, "fg", None), getattr(quiet, "bg", None)))
         srv("/_x?ytm=1")
         ok("UI: sign-in opens YouTube Music", wt(lambda: "Signed in to YouTube Music" in tx() and "Speed dial" in tx(), 8), tx()[-240:])
         code, rw = quit(); ok("UI: sign-in session quits cleanly", code == 0 and not BAD.search(rw), (code, BAD.search(rw)))

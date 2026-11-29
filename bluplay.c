@@ -1181,7 +1181,8 @@ static int reindex_start(void) {
 #define A_DIM 8
 #define A_NP (250 << 8)       /* bits 8+: 256-colour background, black text (now-playing lines: light grey) */
 #define A_PLAYED (244 << 8)   /* progress bar, played part: darker grey */
-#define A_QR (231 << 8)       /* QR: black modules (cube colour 16) on white (231) */
+#define A_QR (231 << 8)       /* light QR modules and quiet zone: black on white */
+#define A_QRD (16 << 8)       /* solid dark QR modules: black on black, so line gaps stay dark */
 #define K_NONE (-1)
 #define K_IGN (-2)
 #define K_UP 0x110001
@@ -1724,21 +1725,25 @@ static int qr_at(int x, int y) {
     if ((unsigned)mx >= (unsigned)qr_n || (unsigned)my >= (unsigned)qr_n) return 0;
     return qr_mod[my * qr_n + mx];
 }
-static void qr_glyphs(char *dst, int row) {   /* two modules per cell: upper, lower */
+static const char *qr_ch(int k) {   /* k = upper<<1 | lower, dark=1: space, lower half, upper half, full */
     static const char *g[4] = {" ", "\xE2\x96\x84", "\xE2\x96\x80", "\xE2\x96\x88"};
-    int side = qr_n + 8; char *p = dst;
-    for (int x = 0; x < side; x++) {
-        int k = (qr_at(x, row * 2) << 1) | qr_at(x, row * 2 + 1);
-        if (k == 0) *p++ = ' ';
-        else { memcpy(p, g[k], 3); p += 3; }
-    }
-    *p = 0;
+    return g[k];
 }
+/* Two module rows per text line. Solid dark cells (both halves dark) use a black
+   background so terminal line spacing stays dark; light cells and the quiet zone
+   use white. A single white background on a full block would show through the
+   leading as a gap, which breaks scanners. */
 static void qr_print(void) {
-    int lines = (qr_n + 8 + 1) / 2; char cell[256];
+    int side = qr_n + 8, lines = (side + 1) / 2;
     for (int r = 0; r < lines; r++) {
-        qr_glyphs(cell, r);
-        fputs("\033[38;5;16;48;5;231m", stdout); fputs(cell, stdout); fputs("\033[0m\n", stdout);
+        int prev = -1;
+        for (int x = 0; x < side; x++) {
+            int k = (qr_at(x, r * 2) << 1) | qr_at(x, r * 2 + 1);
+            int ink = (k == 3);
+            if (ink != prev) { fprintf(stdout, "\033[38;5;16;48;5;%dm", ink ? 16 : 231); prev = ink; }
+            fputs(qr_ch(k), stdout);
+        }
+        fputs("\033[0m\n", stdout);
     }
     fflush(stdout);
 }
@@ -1756,9 +1761,21 @@ static int qr_overlay(void) {
     rput(y0, foot_override, W, A_REV, 1);
     char cell[256];
     for (int r = 0; r < qh; r++) {
-        int y = y0 + 1 + r, w = y == H - 1 ? W - 1 : W;
-        qr_glyphs(cell, r);
-        rput(y, cell, side, A_QR, 0);
+        int y = y0 + 1 + r, w = y == H - 1 ? W - 1 : W, x = 0;
+        while (x < side) {
+            int k0 = (qr_at(x, r * 2) << 1) | qr_at(x, r * 2 + 1);
+            int ink = (k0 == 3), n = 0, x1 = x;
+            while (x1 < side) {
+                int k = (qr_at(x1, r * 2) << 1) | qr_at(x1, r * 2 + 1);
+                if ((k == 3) != ink) break;
+                if (k == 0) cell[n++] = ' ';
+                else { memcpy(cell + n, qr_ch(k), 3); n += 3; }
+                x1++;
+            }
+            cell[n] = 0;
+            rput(y, cell, x1 - x, ink ? A_QRD : A_QR, 0);
+            x = x1;
+        }
         if (w > side) rput(y, "", w - side, 0, 0);
     }
     return 1;
@@ -1975,16 +1992,16 @@ static int ytm_present(void) {   /* 1 signed in, 0 not, -1 error. Signed in <=> 
     bfree(&b); return on;
 }
 static int ytm_login_cli(void) {
+    int y = ytm_present();
+    if (y < 0) { fprintf(stderr, "Error: %s\n", ERR); return 1; }
+    if (y) { printf("YouTube Music is already signed in.\n"); fflush(stdout); return 0; }
     char url[400]; ytm_cred_url(url, sizeof url);
-    printf("%s\n", url); fflush(stdout);   /* unchanged first line, so a pipe stays a URL */
+    printf("%s\n", url); fflush(stdout);   /* first line stays the URL, so a pipe stays a URL */
     if (isatty(1) && qr_prepare(url)) {
         struct winsize ws;
         int side = qr_n + 8, lines = (side + 1) / 2;
         if (ioctl(1, TIOCGWINSZ, &ws) == 0 && ws.ws_col >= side + 1 && ws.ws_row >= lines + 1) qr_print();
     }
-    int y = ytm_present();
-    if (y < 0) { fprintf(stderr, "Error: %s\n", ERR); return 1; }
-    if (y) { printf("YouTube Music is already signed in.\n"); fflush(stdout); return 0; }
     printf("Waiting for YouTube Music (open the URL in a browser, Ctrl-C to stop)...\n"); fflush(stdout);
     double end = mono() + 180;
     while (mono() < end) {
@@ -4430,7 +4447,7 @@ static void usage(FILE *o) {
           "      --queue                print the play queue and exit\n"
           "      --reindex              rescan the player's library and show progress\n"
           "      --shares               list the network shares the player indexes (N in the player manages them)\n"
-          "      --ytm-login            print the YouTube Music sign-in URL and wait until the player is signed in\n"
+          "      --ytm-login            print the YouTube Music sign-in URL and QR, or say if already signed in\n"
           "      --qr TEXT              print TEXT as a QR code and exit\n"
           "      --seek [+|-]SECONDS    jump to that position in the current track (+/-: relative) and exit\n"
           "      --group IP[:PORT]      add that player to this player's group (multi-room) and exit\n"
