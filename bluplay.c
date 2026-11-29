@@ -1181,8 +1181,6 @@ static int reindex_start(void) {
 #define A_DIM 8
 #define A_NP (250 << 8)       /* bits 8+: 256-colour background, black text (now-playing lines: light grey) */
 #define A_PLAYED (244 << 8)   /* progress bar, played part: darker grey */
-#define A_QR (231 << 8)       /* light QR modules and quiet zone: black on white */
-#define A_QRD (16 << 8)       /* solid dark QR modules: black on black, so line gaps stay dark */
 #define K_NONE (-1)
 #define K_IGN (-2)
 #define K_UP 0x110001
@@ -1725,23 +1723,18 @@ static int qr_at(int x, int y) {
     if ((unsigned)mx >= (unsigned)qr_n || (unsigned)my >= (unsigned)qr_n) return 0;
     return qr_mod[my * qr_n + mx];
 }
-static const char *qr_ch(int k) {   /* k = upper<<1 | lower, dark=1: space, lower half, upper half, full */
-    static const char *g[4] = {" ", "\xE2\x96\x84", "\xE2\x96\x80", "\xE2\x96\x88"};
-    return g[k];
-}
-/* Two module rows per text line. Solid dark cells (both halves dark) use a black
-   background so terminal line spacing stays dark; light cells and the quiet zone
-   use white. A single white background on a full block would show through the
-   leading as a gap, which breaks scanners. */
+/* Spaces with a background colour only: Terminal paints the cell background
+   across the full line height, so leading does not cut a hairline through the
+   code. Two columns per module make a square (cells are about twice as tall
+   as they are wide). 40 = black, 107 = bright white. */
 static void qr_print(void) {
-    int side = qr_n + 8, lines = (side + 1) / 2;
-    for (int r = 0; r < lines; r++) {
+    int side = qr_n + 8;
+    for (int y = 0; y < side; y++) {
         int prev = -1;
         for (int x = 0; x < side; x++) {
-            int k = (qr_at(x, r * 2) << 1) | qr_at(x, r * 2 + 1);
-            int ink = (k == 3);
-            if (ink != prev) { fprintf(stdout, "\033[38;5;16;48;5;%dm", ink ? 16 : 231); prev = ink; }
-            fputs(qr_ch(k), stdout);
+            int ink = qr_at(x, y);
+            if (ink != prev) { fputs(ink ? "\033[40m" : "\033[107m", stdout); prev = ink; }
+            fputs("  ", stdout);
         }
         fputs("\033[0m\n", stdout);
     }
@@ -1754,29 +1747,21 @@ static int qr_cli(const char *text) {
 /* 1 when the QR (plus its URL line and 4-module quiet zone) fits. Last line is W-1 cells, so width must be < W. */
 static int qr_overlay(void) {
     if (!qr_show || qr_n <= 0 || !foot_override) return 0;
-    int side = qr_n + 8, qh = (side + 1) / 2;
-    if (side > W - 1 || qh + 1 > H) return 0;
-    int y0 = H - (qh + 1);
-    for (int i = 0; i < qh + 1; i++) breset(&rows[y0 + i]);
+    int side = qr_n + 8, cw = side * 2;
+    if (cw > W - 1 || side + 1 > H) return 0;
+    int y0 = H - (side + 1);
+    for (int i = 0; i < side + 1; i++) breset(&rows[y0 + i]);
     rput(y0, foot_override, W, A_REV, 1);
-    char cell[256];
-    for (int r = 0; r < qh; r++) {
-        int y = y0 + 1 + r, w = y == H - 1 ? W - 1 : W, x = 0;
-        while (x < side) {
-            int k0 = (qr_at(x, r * 2) << 1) | qr_at(x, r * 2 + 1);
-            int ink = (k0 == 3), n = 0, x1 = x;
-            while (x1 < side) {
-                int k = (qr_at(x1, r * 2) << 1) | qr_at(x1, r * 2 + 1);
-                if ((k == 3) != ink) break;
-                if (k == 0) cell[n++] = ' ';
-                else { memcpy(cell + n, qr_ch(k), 3); n += 3; }
-                x1++;
-            }
-            cell[n] = 0;
-            rput(y, cell, x1 - x, ink ? A_QRD : A_QR, 0);
-            x = x1;
+    for (int my = 0; my < side; my++) {
+        int y = y0 + 1 + my, w = y == H - 1 ? W - 1 : W, prev = -1;
+        Buf *r = &rows[y];
+        for (int x = 0; x < side; x++) {
+            int ink = qr_at(x, my);
+            if (ink != prev) { bputs(r, ink ? "\033[40m" : "\033[107m"); prev = ink; }
+            bputs(r, "  ");
         }
-        if (w > side) rput(y, "", w - side, 0, 0);
+        bputs(r, "\033[0m");
+        if (w > cw) rput(y, "", w - cw, 0, 0);
     }
     return 1;
 }
@@ -1977,7 +1962,7 @@ static char *ytm_label(const char *track, const char *title) {
 static void ytm_cred_url(char *out, size_t cap) {   /* port 80, not 11000. Never a token. */
     char host[128]; cpy(host, sizeof host, HOST);
     char *c = strrchr(host, ':'); if (c) *c = 0;
-    xsnprintf(out, cap, "http://%s/credentials?service=YTM&noheader=1&schemaVersion=36&playnum=1", host);
+    xsnprintf(out, cap, "http://%s/credentials?service=YTM&noheader=1&schemaVersion=36", host);  /* playnum defaults to 1 on the player */
 }
 static int ytm_present(void) {   /* 1 signed in, 0 not, -1 error. Signed in <=> <service name="YTM">. */
     Buf b = {0};
@@ -1999,8 +1984,8 @@ static int ytm_login_cli(void) {
     printf("%s\n", url); fflush(stdout);   /* first line stays the URL, so a pipe stays a URL */
     if (isatty(1) && qr_prepare(url)) {
         struct winsize ws;
-        int side = qr_n + 8, lines = (side + 1) / 2;
-        if (ioctl(1, TIOCGWINSZ, &ws) == 0 && ws.ws_col >= side + 1 && ws.ws_row >= lines + 1) qr_print();
+        int side = qr_n + 8;
+        if (ioctl(1, TIOCGWINSZ, &ws) == 0 && ws.ws_col >= side * 2 && ws.ws_row >= side + 2) qr_print();
     }
     printf("Waiting for YouTube Music (open the URL in a browser, Ctrl-C to stop)...\n"); fflush(stdout);
     double end = mono() + 180;
