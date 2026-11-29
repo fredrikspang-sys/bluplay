@@ -251,42 +251,40 @@ def ytm_chip(text, key, sel):
     return ('<item text=%s%s><action type="player-link" URI="/ui/action?Cfilter=%s" refreshScreen="true"/></item>'
             % (qa(text), ' selected="true"' if sel else "", key))
 def ytm_home():
-    f = YTM["filter"]
-    chips = (ytm_chip("All", "YTM-0~%40all", f == "all") + ytm_chip("Music", "YTM-0~music", f == "music")
-             + ytm_chip("Podcasts", "YTM-0~podcast", f == "podcast"))
-    lib = ('<row id="first-0" title="Library"><action type="browse" URI="/ui/browseMenuGroup?service=YTM&amp;menuGroupId=YTM-Favourites" '
-           'resultType="screen" title="Library"/></row>')
+    # Live 4.18.26 home: two <list id="YTM-">, no <row>s. Library has no action; shelves browse /ui/BrowseObjects.
     va = "/ui/BrowseObjects?type=BrowseMenu&amp;service=YTM&amp;title=Speed+dial&amp;url=/RadioBrowse?url=musicSections/opaque"
-    if f == "podcast":
-        body = ('<row id="pods" title="Podcasts for you"><list><item title="A podcast" duration="12:00">'
-                '<action type="player-link" URI="/ui/prf?u=/Add?playnow=1&amp;file=YTM:tracks/PODCAST1234"/></item></list></row>')
-    else:
-        body = (
-            '<row id="speed" title="Speed dial"><action type="browse" URI="%s" resultType="screen" title="Speed dial"/>'
-            '<menuAction text="View All"><action type="browse" URI="%s" resultType="screen"/></menuAction><list>'
-            '<item title="Tatry we mgle" duration="3:50"><action type="player-link" URI="/ui/prf?u=/Add?playnow=1&amp;file=YTM:tracks/DYrByNjvhXQ"/></item>'
-            '<item title="Second song" duration="2:10"><action type="player-link" URI="/ui/prf?u=/Add?playnow=1&amp;file=YTM:tracks/abcdefghijk"/></item>'
-            '</list></row>'
-            '<row id="mixed" title="Mixed for you"><menuAction text="View All"><action type="browse" URI="%s" resultType="screen"/></menuAction>'
-            '<largeThumbnail title="Refleksjon og sjelefred" subTitle="A mix of songs">'
-            '<action type="browse" URI="/ui/browseContext?service=YTM&amp;title=Refleksjon&amp;type=Playlist&amp;url=/Playlists?service=YTM&amp;playlistid=YTM:mix:playlists/RD1" resultType="screen"/>'
-            '<playAction type="player-link" URI="/ui/prf?u=/Load?service=YTM&amp;name=Refleksjon&amp;id=YTM:mix:playlists/RD1"/>'
-            '</largeThumbnail></row>') % (va, va, va)
-    return ('<screen id="screen-YTM" service="YTM" navigationTitle="YouTube Music"><selectorMenu>%s</selectorMenu>%s%s</screen>'
-            % (chips, lib, body))
+    mix = "/ui/BrowseObjects?type=BrowseMenu&amp;service=YTM&amp;title=Mixed+for+you&amp;url=/RadioBrowse?url=musicSections/opaque2"
+    return (
+        '<screen id="screen-YTM" service="YTM" navigationTitle="YouTube Music">'
+        '<list id="YTM-"><item title="Library"></item></list>'
+        '<list id="YTM-">'
+        '<item title="Speed dial"><action type="browse" resultType="screen" URI="%s"/></item>'
+        '<item title="Mixed for you"><action type="browse" resultType="screen" URI="%s"/></item>'
+        '</list></screen>'
+    ) % (va, mix)
 VIEWALL = ('<screen id="screen-YTM-Objects" service="YTM" navigationTitle="Speed dial"><list>'
-           '<item title="Tatry we mgle" duration="3:50"><action type="player-link" URI="/ui/prf?u=/Add?playnow=1&amp;file=YTM:tracks/DYrByNjvhXQ"/></item>'
-           '<item title="Extra track" duration="1:00"><action type="player-link" URI="/ui/prf?u=/Add?playnow=1&amp;file=YTM:tracks/EXTRA123456"/></item>'
+           '<item title="Tatry we mgle" duration="3:50"><action type="player-link" URI="/Add?playnow=1&amp;file=YTM:tracks/DYrByNjvhXQ"/></item>'
+           '<item title="Extra track" duration="1:00"><action type="player-link" URI="/Add?playnow=1&amp;file=YTM:tracks/EXTRA123456"/></item>'
+           '<item title="Quiet Ocean" subTitle="an artist" subSubTitle="1 song">'
+           '<action type="context-browse" resultType="Album" service="YTM" URI="/Albums?service=YTM&amp;albumid=releases/OLAK"/></item>'
+           '<item title="Refleksjon og sjelefred" subTitle="A mix of songs">'
+           '<action type="context-browse" resultType="Playlist" service="YTM" URI="/Playlists?service=YTM&amp;playlist=Refleksjon&amp;playlistid=YTM:mix:playlists/RD1"/></item>'
            '</list></screen>')
 FAV = ('<screen id="screen-YTM-Favourites" service="YTM" navigationTitle="Library"><row id="liked" title="Liked songs"><list>'
-       '<item title="Liked song" duration="3:00"><action type="player-link" URI="/ui/prf?u=/Add?playnow=1&amp;file=YTM:tracks/LIKED123456"/></item>'
+       '<item title="Liked song" duration="3:00"><action type="player-link" URI="/Add?playnow=1&amp;file=YTM:tracks/LIKED123456"/></item>'
        '</list></row></screen>')
 ALBUM = ('<screen id="screen-YTM-Album" service="YTM" navigationTitle="YouTube Music">'
-         '<header title="тихий океан 2025" subTitle="неаринаменя" subSubTitle="Single - 3:55">'
-         '<button text="Play all"><action type="player-link" URI="/ui/prf?u=/Add?playnow=1&amp;service=YTM&amp;albumid=releases/OLAK&amp;shuffle=0"/></button>'
-         '<button text="Shuffle"><action type="player-link" URI="/ui/prf?u=/Add?albumid=releases/OLAK&amp;playnow=1&amp;service=YTM&amp;shuffle=1&amp;where=nextAlbum"/></button>'
+         '<header title="Quiet Ocean" subTitle="an artist" subSubTitle="Single - 3:55">'
+         '<button text="Play all"><action type="player-link" URI="/Add?playnow=1&amp;service=YTM&amp;albumid=releases/OLAK&amp;shuffle=0"/></button>'
+         '<button text="Shuffle"><action type="player-link" URI="/Add?albumid=releases/OLAK&amp;playnow=1&amp;service=YTM&amp;shuffle=1&amp;where=nextAlbum"/></button>'
          '</header><list><item track="1" title="тихий океан 2025" duration="3:55">'
-         '<action type="player-link" URI="/ui/prf?u=/Add?playnow=1&amp;file=YTM:tracks/ie1mal-mjus"/></item></list></screen>')
+         '<action type="player-link" URI="/Add?playnow=1&amp;file=YTM:tracks/ie1mal-mjus"/></item></list></screen>')
+PLAYLIST = ('<screen id="screen-YTM-Playlist" service="YTM" navigationTitle="YouTube Music">'
+            '<header title="Refleksjon og sjelefred" subTitle="A mix of songs">'
+            '<button text="Play all"><action type="player-link" URI="/Load?service=YTM&amp;name=Refleksjon&amp;id=YTM:mix:playlists/RD1"/></button>'
+            '<button text="Shuffle"><action type="player-link" URI="/Load?service=YTM&amp;name=Refleksjon&amp;id=YTM:mix:playlists/RD1&amp;shuffle=1"/></button>'
+            '</header><list><item track="1" title="Mix track" duration="3:00">'
+            '<action type="player-link" URI="/Add?playnow=1&amp;file=YTM:tracks/MIXTRACK001"/></item></list></screen>')
 
 LOOP = [0]
 GRP = set()   # (ip, port) of grouped players (AddSlave/RemoveSlave)
@@ -426,8 +424,11 @@ class H(http.server.BaseHTTPRequestHandler):
             x = '<services>%s<service name="LocalMusic" displayname="Library" type="LocalMusic"/></services>' % ytm
         elif p == "/ui/browseMenuGroup" and g("service") == "YTM":
             x = FAV if g("menuGroupId") == "YTM-Favourites" else ytm_home()
-        elif p == "/ui/browseContext" and g("service") == "YTM": x = ALBUM
+        elif p == "/ui/browseContext" and g("service") == "YTM":
+            x = PLAYLIST if (g("type") or "").lower() == "playlist" else ALBUM
         elif p == "/ui/BrowseObjects": x = VIEWALL
+        elif p == "/Albums" and g("service") == "YTM":
+            x = '<albums service="YTM"><album title="Quiet Ocean"/></albums>'
         elif p == "/ui/action":
             ytm_set_filter(g("Cfilter")); x = "<ok/>"
         elif p == "/ui/prf":

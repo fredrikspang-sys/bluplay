@@ -1941,6 +1941,20 @@ static void jump(Level *L) {
  * wait, and only while that prompt is on screen. Search uses GET /Search?service=YTM&expr=
  * (classic <browse> items). That request was not in the capture; it is unverified on a real player. */
 static void ytm_set(char **d, char *s) { if (!s) return; free(*d); *d = s; }
+/* context-browse URIs (/Albums, /Playlists) are not <screen>s; open them via /ui/browseContext. */
+static char *ytm_context_url(const char *service, const char *title, const char *type, const char *uri) {
+    const char *svc = (service && *service) ? service : "YTM";
+    const char *typ = (type && *type) ? type : "";
+    const char *tit = title ? title : "";
+    if (!*typ) typ = (uri && strstr(uri, "/Playlists")) ? "Playlist" : "Album";
+    Buf u = {0};
+    bputs(&u, "/ui/browseContext?service="); urlq(&u, svc, NULL, 1);
+    bputs(&u, "&title="); urlq(&u, tit, NULL, 1);
+    bputs(&u, "&type="); urlq(&u, typ, NULL, 1);
+    bputs(&u, "&url="); urlq(&u, uri ? uri : "", NULL, 1);
+    return u.p;
+}
+static int ytm_is_browse(const char *ty) { return ty && (!strcmp(ty, "browse") || !strcmp(ty, "context-browse")); }
 static char *ytm_join(const char *a, const char *b) {
     int ha = a && *a, hb = b && *b;
     if (ha && hb) { size_t n = strlen(a) + strlen(b) + 4; char *o = xrealloc(NULL, n); snprintf(o, n, "%s - %s", a, b); return o; }
@@ -2167,10 +2181,20 @@ static void ytm_emit_card(Items *out, int kind, int selected, char *text, char *
     }
     if (in_row) *row_card = 1;
     Item it; memset(&it, 0, sizeof it);
+    if ((!browse || !*browse) && text && !strcmp(text, "Library")) {
+        free(browse);
+        browse = xstrdup("/ui/browseMenuGroup?service=YTM&menuGroupId=YTM-Favourites");
+    }
     if (kind == 4) {
         it.type = xstrdup("filter"); it.text = xstrdup(text && *text ? text : "?");
         if (selected) it.text2 = xstrdup("selected");
         it.aurl = play; play = NULL;
+    } else if (kind == 1 && browse && *browse) {
+        it.type = xstrdup("link");
+        it.text = in_row ? ytm_indent(text) : xstrdup(text && *text ? text : "?");
+        it.text2 = text2; text2 = NULL;
+        it.bkey = browse; browse = NULL;
+        it.purl = play; play = NULL;
     } else if (kind == 1) {
         it.type = xstrdup("track"); it.text = ytm_label(track, text); it.text2 = text2; text2 = NULL; it.purl = play; play = NULL;
     } else if (kind == 3) {
@@ -2249,13 +2273,19 @@ static void ytm_parse(const char *xml, Items *out, char *sid, size_t sidcap) {
             if (ck) cd = depth;
         } else if (tag_is(&tg, "action") || tag_is(&tg, "playAction")) {
             char *ty = tag_attr(&tg, "type"), *uri = tag_attr(&tg, "URI");
-            if (!uri) { free(ty); }
-            else if (ck == 2) { if (ty && !strcmp(ty, "browse")) ytm_set(&cb, uri); else ytm_set(&cp, uri); }
-            else if (ck == 1 || ck == 3 || ck == 4) { if (!cp) cp = uri; else free(uri); }
+            char *svc = tag_attr(&tg, "service"), *rt = tag_attr(&tg, "resultType"), *at = tag_attr(&tg, "title");
+            if (uri && ty && !strcmp(ty, "context-browse")) {
+                char *ctx = ytm_context_url(svc, (at && *at) ? at : ct, rt, uri);
+                free(uri); uri = ctx;
+            }
+            if (!uri) { }
+            else if (ck == 2) { if (ytm_is_browse(ty)) ytm_set(&cb, uri); else ytm_set(&cp, uri); }
+            else if (ck == 1) { if (ytm_is_browse(ty)) ytm_set(&cb, uri); else if (!cp) cp = uri; else free(uri); }
+            else if (ck == 3 || ck == 4) { if (!cp) cp = uri; else free(uri); }
             else if (menu_d >= 0) ytm_set(&rview, uri);
-            else if (row_d >= 0 && ty && !strcmp(ty, "browse")) ytm_set(&rbrowse, uri);
+            else if (row_d >= 0 && ytm_is_browse(ty)) ytm_set(&rbrowse, uri);
             else free(uri);
-            free(ty);
+            free(ty); free(svc); free(rt); free(at);
         }
         if (tg.kind == 1) depth++;
         else if (ck && cd == depth) {
