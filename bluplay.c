@@ -1696,7 +1696,8 @@ static void ytm_emit_card(Items *out, int kind, int selected, char *text, char *
     Item it; memset(&it, 0, sizeof it);
     if (kind == 4) {
         it.type = xstrdup("filter"); it.text = xstrdup(text && *text ? text : "?");
-        if (selected) it.text2 = xstrdup("selected"); it.aurl = play; play = NULL;
+        if (selected) it.text2 = xstrdup("selected");
+        it.aurl = play; play = NULL;
     } else if (kind == 1) {
         it.type = xstrdup("track"); it.text = ytm_label(track, text); it.text2 = text2; text2 = NULL; it.purl = play; play = NULL;
     } else if (kind == 3) {
