@@ -34,6 +34,9 @@ Test-only control endpoint: /_x?resetq=N&song=I&state=play|pause|stop&vol=V
        either pauses the player (after S seconds, like most BluOS firmware) or keeps playing (like the NAD)
   /_x?fixed=1 fixed volume (/Status and /Volume report -1, level changes are ignored)
   /_x?ytm=0|1  YouTube Music signed out / in (default in). /_x?loved=1 lists love actions received.
+  /_x?extra=0|1  the player also offers Spotify and Tidal (default 0: not enabled). /_x?manage=sovi|ok sets the url of
+       <services> to a sovi:// link (must be ignored) or back to /redirectToCp?href=/services?... (default).
+  The web port serves /services (the Music Services page) and /credentials?service=<id> (any service).
 """
 import http.server, socketserver, urllib.parse as up, sys, time, os, random, hashlib, threading, re
 from xml.sax.saxutils import escape, quoteattr as qa
@@ -56,6 +59,7 @@ def make_queue(n): return [dict(t="Track %d" % (i + 1), a="Queue Artist", b="Que
 
 Q = make_queue(int(os.environ.get("FAKE_QN", "4")))
 S = {"state": "play", "vol": 40, "db": -40, "pid": 1, "song": 0, "base": 0.0, "t0": time.time(), "idx_t0": 0, "idx_dur": 0, "shuffle": 0, "repeat": 2, "mute": 0, "sleep": 0, "fixed": 0}
+EXTRA = {"on": 0, "manage": "ok"}   # /_x?extra=0|1, /_x?manage=sovi|ok
 YTM = {"on": 1, "filter": "music"}   # /_x?ytm=0|1; filter set by /ui/action?Cfilter=
 LOVED = []
 YTM_TITLES = {
@@ -357,6 +361,8 @@ class H(http.server.BaseHTTPRequestHandler):
             return self.reply("", 404)
         if role == WPORT:
             if p == "/sharecfg": return self.redirect(302, "/settings/library/networkShares?noheader=1")
+            if p == "/services":
+                return self.reply('<html><title>Music Services</title><body>Music Services</body></html>')
             if p == "/credentials":
                 html = ('<html><title>YouTube Music Authorization</title><form action="/credentials" method="POST">'
                         '<input type="hidden" name="service" value="YTM">'
@@ -405,6 +411,8 @@ class H(http.server.BaseHTTPRequestHandler):
             if "addsharefail" in qs: NS["fail"] = int(g("addsharefail"))
             if "creds" in qs: x = '<creds user=%s pwlen="%d"/>' % (qa(NS["user"]), NS["pwlen"])
             if "dellog" in qs: x = "<dellog>%s</dellog>" % "".join('<id id="%d"/>' % i for i in DELLOG)
+            if "extra" in qs: EXTRA["on"] = 1 if g("extra") != "0" else 0
+            if "manage" in qs: EXTRA["manage"] = g("manage")
             if "ytm" in qs: YTM["on"] = 1 if g("ytm") != "0" else 0
             if "loved" in qs: x = "<loved>%s</loved>" % "".join("<id>%s</id>" % escape(i) for i in LOVED)
             bump(); x = x or "<ok/>"
@@ -481,7 +489,12 @@ class H(http.server.BaseHTTPRequestHandler):
                    '<menu><search prompt="Search YouTube Music..." parameterName="expr">'
                    '<menuGroup><menuEntry displayName="Top Results"><browseRequest url="/RadioBrowse"/></menuEntry></menuGroup>'
                    '</search></menu></service>') if YTM["on"] else ""
-            x = ('<services schemaVersion="36">'
+            url = ("sovi://redirect?href=https%%3A%%2F%%2Fexample.com" if EXTRA["manage"] == "sovi"
+                   else "/redirectToCp?href=%%2Fservices%%3Fnoheader%%3D1%%26schemaVersion%%3D35")
+            extra = ('<service name="Spotify" displayname="Spotify" type="CloudService"/>'
+                     '<service name="Tidal" displayname="Tidal" type="CloudService">'
+                     '<search prompt="Search Tidal..." parameterName="expr"><browseRequest url="/Search"/></search></service>') if EXTRA["on"] else ""
+            x = ('<services schemaVersion="36" url="' + url + '">'
                  '<service name="BluOS" displayname="BluOS" type="BluOSPlaylists"/>'
                  '<service name="Capture" displayname="Capture" type="AudioInputs"/>'
                  '<service name="Alarms" displayname="Alarms" type="Alarms"/>'
@@ -494,7 +507,7 @@ class H(http.server.BaseHTTPRequestHandler):
                  '<service name="Airable" displayname="Radio" type="RadioService">'
                  '<search prompt="Search stations and podcasts" parameterName="expr"><menuGroup></menuGroup></search></service>'
                  '<service name="RadioParadise" displayname="Radio Paradise" type="RadioService"/>'
-                 '%s</services>') % ytm
+                 '%s%s</services>') % (extra, ytm)
         elif p == "/ui/browseMenuGroup":
             svc = g("service")
             if svc == "YTM": x = FAV if g("menuGroupId") == "YTM-Favourites" else ytm_home()

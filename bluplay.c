@@ -1382,6 +1382,9 @@ static const char *HELP_LINES[] = {
     "Streaming      Qobuz, TuneIn, Radio Paradise, YouTube Music, ... on the library root when signed in or enabled.",
     "              Enter opens a service, plays a track or station, a adds, A plays now, f searches that service.",
     "              If YouTube Music is not signed in, 'Sign in to YouTube Music' shows a URL (Esc cancels).",
+    "              A service whose account the player does not report is marked 'not verified': Enter offers s = sign in (QR + URL)",
+    "              or b = browse anyway. Spotify plays only from the Spotify app. C shows a QR + URL for the player's Music",
+    "              Services page (add or sign in to a service; closes by itself when the player's services change).",
     "F             love the playing YouTube Music track, when the player offers a love action",
     "",
     "Tab           switch focus between library and queue",
@@ -1985,10 +1988,10 @@ static void ytm_cred_url(char *out, size_t cap) {   /* port 80, not 11000. Never
     xsnprintf(out, cap, "http://%s/credentials?service=YTM&noheader=1&schemaVersion=36", host);  /* playnum defaults to 1 on the player */
 }
 typedef struct { char *name, *display, *type, *prompt, *sbrowse, *param; int has_search; } Svc;
-static Svc *SV; static int NSV;
+static Svc *SV; static int NSV; static char *SVC_MANAGE;   /* SVC_MANAGE = url on <services>: /redirectToCp?href=<Music Services page> */
 static void svc_clear(void) {
     for (int i = 0; i < NSV; i++) { free(SV[i].name); free(SV[i].display); free(SV[i].type); free(SV[i].prompt); free(SV[i].sbrowse); free(SV[i].param); }
-    free(SV); SV = NULL; NSV = 0;
+    free(SV); SV = NULL; NSV = 0; free(SVC_MANAGE); SVC_MANAGE = NULL;
 }
 static Svc *svc_find(const char *name) {
     if (!name || !*name) return NULL;
@@ -2020,7 +2023,8 @@ static int svc_load(void) {
             continue;
         }
         if (ovf || depth >= 32) { if (tg.kind == 1) ovf++; continue; }
-        if (tag_is(&tg, "service") && depth == 1) {
+        if (depth == 0 && tag_is(&tg, "services")) { if (!SVC_MANAGE) SVC_MANAGE = tag_attr(&tg, "url"); }
+        else if (tag_is(&tg, "service") && depth == 1) {
             if (in) { free(cur.name); free(cur.display); free(cur.type); free(cur.prompt); free(cur.sbrowse); free(cur.param); }
             memset(&cur, 0, sizeof cur);
             in = 1; svc_d = depth;
@@ -2074,6 +2078,39 @@ static int ytm_web_port(void) {
     const char *e = getenv("BLUPLAY_WEB_PORT"); char *pe;
     if (e && *e) { long v = strtol(e, &pe, 10); if (pe != e && !*pe && v > 0 && v <= 65535) return (int)v; }
     return 80;
+}
+static int svc_is_spotify(const Svc *s) {   /* BluOS plays Spotify only through Spotify Connect: no browse catalog */
+    return s && ((s->name && !strcasecmp(s->name, "Spotify")) || (s->type && !strcasecmp(s->type, "Spotify")));
+}
+static char *svc_sig(void) {   /* the service ids in the player's order, to see that /Services changed */
+    Buf b = {0};
+    for (int i = 0; i < NSV; i++) { bputs(&b, SV[i].name); bputc(&b, '\n'); }
+    return b.p ? b.p : xstrdup("");
+}
+static void web_url(char *out, size_t cap, const char *path) {   /* the player's port-80 web UI (a phone opens it directly) */
+    char host[128]; cpy(host, sizeof host, HOST);
+    char *c = strrchr(host, ':'); if (c) *c = 0;
+    int p = ytm_web_port();
+    if (p == 80) xsnprintf(out, cap, "http://%s%s", host, path); else xsnprintf(out, cap, "http://%s:%d%s", host, p, path);
+}
+static void svc_cred_url(char *out, size_t cap, const char *svc) {   /* the player's own sign-in page for one service */
+    Buf q = {0}; char path[300];
+    urlq(&q, svc, NULL, 1);
+    xsnprintf(path, sizeof path, "/credentials?service=%s&noheader=1&schemaVersion=36&playnum=1", q.p ? q.p : "");
+    bfree(&q); web_url(out, cap, path);
+}
+/* The Music Services page. /Services publishes it as url=/redirectToCp?href=/services?...; use the href. Only a plain
+   /services path is accepted (never sovi://, a host or a control character); otherwise the default page. */
+static void svc_manage_url(char *out, size_t cap) {
+    char *h = NULL; const char *m = SVC_MANAGE;
+    if (m && *m) {
+        const char *q = strchr(m, '?'); size_t n = q ? (size_t)(q - m) : strlen(m);
+        if (n >= 12 && !strncmp(m + n - 12, "redirectToCp", 12)) h = qparam(m, "href"); else h = xstrdup(m);
+    }
+    int good = h && !strncasecmp(h, "/services", 9) && !strchr(h, ':');
+    for (const char *c = h; good && *c; c++) if ((unsigned char)*c <= ' ' || *c == 127) good = 0;
+    web_url(out, cap, good ? h : "/services?noheader=1&schemaVersion=36");
+    free(h);
 }
 /* one percent-decode; '+' stays '+'. 0 ok, -1 overflow or bad % sequence */
 static int urldec(const char *s, char *out, size_t cap) {
@@ -2253,6 +2290,35 @@ static int ytm_login_cli(void) {
     if (rc && !got_sig && y < 0) fprintf(stderr, "Error: %s\n", ERR);
     else if (rc && !got_sig) fprintf(stderr, "Timed out waiting for YouTube Music.\n");
     ytm_login_stop(); return rc;
+}
+static int svc_add_cli(void) {   /* --add-service: URL (+ QR on a big tty) of the player's Music Services page, then wait for a change */
+    if (svc_load() < 0) { fprintf(stderr, "Error: %s\n", ERR); return 1; }
+    char url[400]; svc_manage_url(url, sizeof url);
+    char *sig = svc_sig();
+    printf("%s\n", url);
+    printf("Open this on your phone (same Wi-Fi) to add or sign in to a music service on the player.\n");
+    ytm_print_qr(url);
+    printf("Waiting for the player's services to change (Ctrl-C to stop)...\n"); fflush(stdout);
+    double end = mono() + 300; int rc = 1, err = 0;
+    while (mono() < end && !got_sig) {
+        struct pollfd pf; memset(&pf, 0, sizeof pf); pf.fd = -1;
+        xpoll(&pf, 1, 2000);
+        if (got_sig) break;
+        if (svc_load() < 0) { err = 1; break; }
+        char *t = svc_sig(); rc = strcmp(t, sig) == 0; free(t);
+        if (!rc) break;
+    }
+    free(sig);
+    if (err) { fprintf(stderr, "Error: %s\n", ERR); return 1; }
+    if (rc && !got_sig) fprintf(stderr, "Timed out waiting for a change.\n");
+    if (rc) return 1;
+    printf("Streaming services:"); int n = 0;
+    for (int i = 0; i < NSV; i++) {
+        if (!svc_is_stream(&SV[i]) && !svc_is_spotify(&SV[i])) continue;
+        char d[160]; cpy(d, sizeof d, SV[i].display); sanitize(d);
+        printf("%s %s", n++ ? "," : "", d);
+    }
+    printf("%s\n", n ? "" : " none"); return 0;
 }
 static void ytm_emit_card(Items *out, int kind, int selected, char *text, char *text2, char *browse, char *play, char *track,
                           int in_row, const char *row_title, int *hdr_done, int *row_card) {
@@ -2480,11 +2546,16 @@ static void svc_root_items(Items *out) {   /* library root only. A /Services err
     if (rc < 0) { cpy(ERR, sizeof ERR, saved); }
     int ytm = 0;
     for (int i = 0; i < NSV; i++) {
-        if (!svc_is_stream(&SV[i])) continue;
-        if (!strcmp(SV[i].name, "YTM")) ytm = 1;
+        const Svc *s = &SV[i]; int sp = svc_is_spotify(s);
+        if (!svc_is_stream(s) && !sp) continue;
+        if (!strcmp(s->name, "YTM")) ytm = 1;
         Item it; memset(&it, 0, sizeof it);
-        it.type = xstrdup("link"); it.text = xstrdup(SV[i].display);
-        Buf u = {0}; bputs(&u, "/ui/browseMenuGroup?service="); urlq(&u, SV[i].name, NULL, 1); it.bkey = u.p;
+        it.text = xstrdup(s->display);
+        if (!sp) { Buf u = {0}; bputs(&u, "/ui/browseMenuGroup?service="); urlq(&u, s->name, NULL, 1); it.bkey = u.p; }
+        /* /Services does not say whether an account service is signed in: only YouTube Music (present <=> signed in) and radio are known */
+        if (sp) { it.type = xstrdup("svc-spot"); it.text2 = xstrdup("play from the Spotify app"); }
+        else if (s->type && !strcmp(s->type, "CloudService") && strcmp(s->name, "YTM")) { it.type = xstrdup("svc-unv"); it.text2 = xstrdup("not verified"); }
+        else it.type = xstrdup("link");
         items_push(out, &it);
     }
     if (!ytm) {
@@ -2584,13 +2655,68 @@ static int ytm_login_ui(int want_on) {   /* 1 = reached want_on, 0 = cancel/time
     }
     foot_override = NULL; qr_show = 0; ytm_login_stop(); return done;
 }
-static void ytm_auth_done(int want_on) {
+static void svc_reload_root(void) {   /* leave any service and read the library root (with /Services) again */
     while (nstack > 1 && (stack[nstack - 1].ytm || stack[nstack - 1].ysearch)) { nstack--; level_free(&stack[nstack]); }
     if (!strcmp(stack[0].key, ROOT) && !stack[0].flat) { if (load(&stack[0]) < 0) say("Error: %s", ERR); }
+}
+static void ytm_auth_done(int want_on) {
+    svc_reload_root();
     if (want_on) {
         say("Signed in to YouTube Music");
         if (open_ytm("/ui/browseMenuGroup?service=YTM", "YouTube Music") < 0) say("Error: %s", ERR);
     } else say("Signed out of YouTube Music");
+}
+/* QR + URL on the bottom line until Esc. The caller has just read /Services. With watch it polls /Services every 3 s
+   (only while this line is up) and closes when the list of services changes. At the end /Services is read once more.
+   1 = the services changed, 0 = closed, -1 = quit. */
+static int url_ui(const char *label, const char *url, int watch) {
+    char line[520]; xsnprintf(line, sizeof line, "%s (Esc closes): %s", label, url);
+    char *sig = svc_sig(), *t;
+    qr_show = qr_prepare(url); foot_override = line; foot_attr = A_REV;
+    double deadline = mono() + 600, next = mono() + 3;
+    int done = 0;
+    for (;;) {
+        if (watch && mono() >= next) {
+            next = mono() + 3;
+            if (svc_load() == 0) { t = svc_sig(); done = strcmp(t, sig) != 0; free(t); if (done) break; }
+        }
+        if (mono() >= deadline) break;
+        draw();
+        int k = read_key(200);
+        if (got_sig || k == 'q' || k == 3) { done = -1; break; }
+        if (got_winch) { got_winch = 0; continue; }
+        if (k == 27 || k == 'h' || k == 127 || k == 8 || k == K_LEFT) break;
+    }
+    foot_override = NULL; qr_show = 0;
+    if (done == 0 && svc_load() == 0) { t = svc_sig(); done = strcmp(t, sig) != 0; free(t); }
+    free(sig); return done;
+}
+static int svc_add_ui(void) {   /* C: the player's Music Services page as QR + URL; the root is read again afterwards */
+    if (svc_load() < 0) { say("Error: %s", ERR); return 0; }
+    char url[400]; svc_manage_url(url, sizeof url);
+    int r = url_ui("Add a service", url, 1);
+    if (r > 0) { svc_reload_root(); say("Streaming services updated"); }
+    return r < 0 ? -1 : 0;
+}
+static int svc_unverified_ui(const char *name, const char *title) {   /* 1 = done, -1 = quit */
+    char line[300];
+    xsnprintf(line, sizeof line, "%s is not verified: s sign in  b browse anyway  Esc cancels", title);
+    foot_override = line; foot_attr = A_REV; draw();
+    int k = modal_key(1); foot_override = NULL;
+    if (k == K_NONE) return -1;
+    if (k == 's') {
+        char url[400], lab[200];
+        svc_cred_url(url, sizeof url, name); xsnprintf(lab, sizeof lab, "Sign in to %s", title);
+        int r = url_ui(lab, url, 0);
+        if (r > 0) { svc_reload_root(); say("Streaming services updated"); }
+        return r < 0 ? -1 : 0;
+    }
+    if (k == 'b') {
+        Buf u = {0}; bputs(&u, "/ui/browseMenuGroup?service="); urlq(&u, name, NULL, 1);
+        if (open_ytm(u.p, title) < 0) say("Error: %s", ERR);
+        bfree(&u);
+    }
+    return 0;
 }
 static int in_service(void) {
     for (int i = 0; i < nstack; i++) if (stack[i].ytm || stack[i].ysearch || stack[i].svc[0]) return 1;
@@ -3192,6 +3318,7 @@ static int do_key(int k) {
     else if (k == 'w') pl_save();
     else if (k == 'L') pl_ui();
     else if (k == 'N') shares_ui();
+    else if (k == 'C') { if (svc_add_ui() < 0) return 1; }
     else if ((k == ',' || k == '.') && seek_to(pos_now() + (k == '.' ? 10 : -10), &S) < 0) say("Error: %s", ERR);
     else if (k == '?') help_screen();
     else if (k == 'G') group_ui();
@@ -3240,6 +3367,12 @@ static int do_key(int k) {
                 if (r < 0) return 1;
                 if (r > 0) ytm_auth_done(want);
             }
+        } else if (enter && !strcmp(ty, "svc-spot")) {
+            say("Spotify: play from the Spotify app (Spotify Connect)");
+        } else if (enter && !strcmp(ty, "svc-unv")) {
+            char *sv = it->bkey ? qparam(it->bkey, "service") : NULL, tt[160]; cpy(tt, sizeof tt, Z(it->text));
+            int r = sv ? svc_unverified_ui(sv, tt) : 0; free(sv);
+            if (r < 0) return 1;
         } else if (enter && is_dir(it) && it->bkey && it->bkey[0] == '/') {
             const char *tt = it->text ? it->text : "?"; while (*tt == ' ') tt++;
             if (open_ytm(it->bkey, *tt ? tt : "?") < 0) say("Error: %s", ERR);
@@ -3250,7 +3383,7 @@ static int do_key(int k) {
             if (n < 0) say("Error: %s", ERR); else say("%s%s", n ? "Playing: " : "Cannot play: ", Z(it->text));
             safe_refresh(1);
         } else if (k == 'a' || k == 'A') {
-            if (!strcmp(ty, "hdr") || !strcmp(ty, "filter") || !strcmp(ty, "ytm-in") || !strcmp(ty, "ytm-login") || !strcmp(ty, "ytm-logout")) { }
+            if (!strcmp(ty, "hdr") || !strcmp(ty, "filter") || !strcmp(ty, "ytm-in") || !strcmp(ty, "ytm-login") || !strcmp(ty, "ytm-logout") || !strcmp(ty, "svc-spot") || !strcmp(ty, "svc-unv")) { }
             else {
                 int n = add(it, k == 'A', 0);
                 if (n < 0) say("Error: %s", ERR);
@@ -4784,7 +4917,7 @@ static void usage(FILE *o) {
     fputs("bluplay " BLUPLAY_VERSION " - a minimalistic terminal music player for BluOS streamers\n\n"
           "usage: bluplay [options]                  start the full-screen player\n"
           "       bluplay [options] FILE|DIR...      play files now (rest of the folder queued after it), then the player\n"
-          "       bluplay [options] --status | --queue | --reindex | --shares | --discover | --ytm-login\n\n"
+          "       bluplay [options] --status | --queue | --reindex | --shares | --discover | --ytm-login | --add-service\n\n"
           "options:\n"
           "  -H, --host HOST[:PORT]     player address (default: discovered via mDNS or LSDP)\n"
           "  -p, --port PORT            player HTTP port (default 11000)\n"
@@ -4806,6 +4939,7 @@ static void usage(FILE *o) {
           "      --reindex              rescan the player's library and show progress\n"
           "      --shares               list the network shares the player indexes (N in the player manages them)\n"
           "      --ytm-login            sign in to YouTube Music from a phone (no BluOS app), or say if already signed in\n"
+          "      --add-service          show a QR + URL for the player's Music Services page (add or sign in to a service), wait for the change\n"
           "      --qr TEXT              print TEXT as a QR code and exit\n"
           "      --seek [+|-]SECONDS    jump to that position in the current track (+/-: relative) and exit\n"
           "      --group IP[:PORT]      add that player to this player's group (multi-room) and exit\n"
@@ -4917,7 +5051,7 @@ int main(int argc, char **argv) {
     else { cfg_default_path(CFG.cfgpath, sizeof CFG.cfgpath); if (CFG.cfgpath[0]) cfg_load(CFG.cfgpath, 0); }
     cfg_env();
 
-    enum { M_TUI, M_STATUS, M_QUEUE, M_REINDEX, M_SHARES, M_DISCOVER, M_GROUP, M_UNGROUP, M_SEEK, M_YTMLOGIN } mode = M_TUI; const char *gip = NULL, *qr_text = NULL;
+    enum { M_TUI, M_STATUS, M_QUEUE, M_REINDEX, M_SHARES, M_DISCOVER, M_GROUP, M_UNGROUP, M_SEEK, M_YTMLOGIN, M_ADDSVC } mode = M_TUI; const char *gip = NULL, *qr_text = NULL;
     int no_ui = 0; char **files = xrealloc(NULL, (size_t)argc * sizeof(char *)); int nfiles = 0, only_files = 0;
     for (int i = 1; i < argc; i++) {
         char *a = argv[i], *val = NULL, opt[64];
@@ -4956,6 +5090,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(opt, "--reindex")) mode = M_REINDEX;
         else if (!strcmp(opt, "--shares")) mode = M_SHARES;
         else if (!strcmp(opt, "--ytm-login")) mode = M_YTMLOGIN;
+        else if (!strcmp(opt, "--add-service")) mode = M_ADDSVC;
         else if (!strcmp(opt, "--qr")) { NEEDVAL(); qr_text = val; }
         else if (!strcmp(opt, "--group") || !strcmp(opt, "--ungroup")) { NEEDVAL(); gip = val; mode = opt[2] == 'g' ? M_GROUP : M_UNGROUP; }
         else if (!strcmp(opt, "--seek")) { NEEDVAL(); gip = val; mode = M_SEEK; }
@@ -4972,6 +5107,7 @@ int main(int argc, char **argv) {
     if (mode == M_REINDEX) { reindex_cli(); free(files); return 0; }
     if (mode == M_SHARES) { free(files); return ns_cli(); }
     if (mode == M_YTMLOGIN) { free(files); return ytm_login_cli(); }
+    if (mode == M_ADDSVC) { free(files); return svc_add_cli(); }
     if (mode == M_SEEK) {
         free(files); Status st; char *e; long v = strtol(gip, &e, 10);
         if (e == gip || *e) { fprintf(stderr, "bluplay: --seek needs a number of seconds\n"); return 2; }

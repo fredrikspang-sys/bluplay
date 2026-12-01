@@ -240,6 +240,25 @@ try:
     ok("--status shows a YTM title and AAC 256 kbps", rc == 0 and "Tatry we mgle" in out and "AAC 256 kbps" in out, (rc, out, err))
     srv("/_x?resetq=20&song=0&state=play&vol=40"); srv("/_x?ytm=1"); srv("/_x?sleep=0")
 
+    # ---- --add-service: URL of the player's Music Services page, waits for /Services to change (never POSTs)
+    logp = os.path.join(TMP, "req.log")
+    for mg, want in (("sovi", "http://127.0.0.1:%d/services?noheader=1&schemaVersion=36" % WPORT), ("ok", "http://127.0.0.1:%d/services?noheader=1&schemaVersion=35" % WPORT)):
+        srv("/_x?extra=0&manage=" + mg)
+        cut = len(open(logp).read())
+        ap = subprocess.Popen([BIN, "--add-service", "--host", HOSTARG], env=env(), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        aurl = ap.stdout.readline().strip()
+        page = urllib.request.urlopen(aurl, timeout=5).read().decode() if aurl.startswith("http://127.0.0.1:") else ""
+        time.sleep(0.3); srv("/_x?extra=1")
+        import threading; tm = threading.Timer(15, ap.kill); tm.start()
+        aout = ap.stdout.read(); aerr = ap.stderr.read(); ap.wait(); tm.cancel()   # the rest of stdout, after the URL line
+        aout = "".join(["%s\n" % aurl, aout])
+        newlog = open(logp).read()[cut:]
+        ok("--add-service prints the Music Services URL (%s)" % ("sovi:// ignored, default page" if mg == "sovi" else "unwrapped from /redirectToCp"), aurl == want and "Music Services" in page, (aurl, want, page))
+        ok("--add-service (%s) waits, re-reads /Services and lists the new services" % mg, ap.returncode == 0 and "Waiting" in aout and "Streaming services:" in aout
+           and "Spotify" in aout and "Tidal" in aout and "TuneIn" in aout and "YouTube Music" in aout and "sovi" not in aout + aerr, (ap.returncode, aout, aerr))
+        ok("--add-service only reads (no POST, no /credentials, no sovi)", "POST" not in newlog and "/credentials" not in newlog and "sovi" not in newlog and "/Services" in newlog, newlog)
+    srv("/_x?extra=0&manage=ok")
+
     # ---- full-screen UI in a pseudo-terminal
     if pyte is None:
         print("skip UI tests (python module 'pyte' not installed)")
@@ -572,7 +591,7 @@ try:
         ky(b"F"); ok("UI: F with no love action", wt(lambda: "No love action" in tx()), tx()[-200:])
         ky(b"h"); ok("UI: library root offers YouTube Music", wt(lambda: "Artists" in tx() and "YouTube Music" in tx() and "Sign in" not in tx()), tx())
         ok("UI: library root lists streaming services", "Qobuz" in tx() and "TuneIn" in tx() and "Radio Paradise" in tx() and "YouTube Music" in tx(), tx())
-        ky(b"g"); ky(b"q"); ky(b"\r")
+        ky(b"g"); ky(b"q"); ky(b"\r"); ky(b"b")
         ok("UI: Qobuz home", wt(lambda: "New Albums" in tx() and "Example Album" in tx(), 8), tx())
         ky(b"g"); ky(b"e"); ky(b"\r")
         ok("UI: Qobuz album opens browseContext", wt(lambda: "Play all" in tx() and "Example Album" in tx() and "Example Song" in tx(), 8), tx())
@@ -666,6 +685,43 @@ try:
         ok("UI: terminal too small for the QR shows the URL only", wt(lambda: "Sign in (Esc cancels): http://127.0.0.1:" in tx(), 4) and not qr_bg(), tx()[-200:])
         code, rw = quit(); ok("UI: tiny sign-in session quits cleanly", code == 0 and not BAD.search(rw), (code, BAD.search(rw)))
         srv("/_x?ytm=1")
+        # ---- streaming roots: unverified marks, Spotify, add service
+        srv("/_x?resetq=20&song=0&state=play&vol=40&fixed=0"); srv("/_x?ytm=1&extra=0&manage=ok")
+        sc, tx, wt, ky, quit = session(ui_rows=50, ui_cols=130)
+        ok("UI: services session starts", wt(lambda: "Queue (20)" in tx() and "Alpha" in tx(), 10), tx())
+        ky(b"h"); ok("UI: root lists the services in the player's order", wt(lambda: "TuneIn" in tx() and "Qobuz" in tx()), tx())
+        def at(n): return next((y for y, l in enumerate(sc.display) if ("/ " + n) in l), -1)
+        order = [at(n) for n in ("TuneIn", "Qobuz", "Radio  ", "Radio Paradise", "YouTube Music")]
+        ok("UI: the order is the player's (TuneIn, Qobuz, Radio, Radio Paradise, YouTube Music)", all(y >= 0 for y in order) and order == sorted(order) and len(set(order)) == 5, order)
+        ok("UI: only the account service Qobuz is marked 'not verified'", tx().count("not verified") == 1 and "Qobuz  - not verified" in tx() and "TuneIn  - not" not in tx() and "YouTube Music  - not" not in tx(), tx())
+        ky(b"g"); ky(b"q"); ky(b"\r")
+        ok("UI: Enter on an unverified service offers sign in or browse anyway", wt(lambda: "Qobuz is not verified: s sign in  b browse anyway" in tx(), 4), tx()[-200:])
+        ky(b"\x1b", 0.5)
+        ok("UI: Esc cancels the offer", wt(lambda: "not verified: s sign in" not in tx() and "New Albums" not in tx(), 4), tx()[-200:])
+        cut = len(open(logp).read()); ky(b"\r"); ky(b"s", 0.5)
+        ok("UI: s shows the player's own sign-in page URL (no sovi, no POST)", wt(lambda: "Sign in to Qobuz (Esc closes): http://127.0.0.1:%d/credentials?service=Qobuz&noheader=1" % WPORT in tx(), 4) and "sovi" not in tx(), tx()[-200:])
+        def qr_dark():
+            return sum(1 for y in range(len(sc.display)) for x in range(len(sc.display[y])) if sc.display[y][x] == " " and sc.buffer[y][x].bg == "black")
+        ok("UI: the sign-in page is also shown as a QR", qr_dark() > 80, qr_dark())
+        ky(b"\x1b", 0.5)
+        ok("UI: Esc closes it and nothing was posted", wt(lambda: "Esc closes" not in tx(), 4) and "POST" not in open(logp).read()[cut:], open(logp).read()[cut:])
+        ky(b"\r"); ky(b"b")
+        ok("UI: b browses an unverified service anyway", wt(lambda: "New Albums" in tx() and "Example Album" in tx(), 8), tx())
+        ky(b"h")
+        ky(b"C", 0.5)
+        ok("UI: C shows the Music Services URL as text and QR", wt(lambda: "Add a service (Esc closes): http://127.0.0.1:%d/services?noheader=1&schemaVersion=35" % WPORT in tx(), 4) and qr_dark() > 80 and "sovi" not in tx(), tx()[-200:])
+        srv("/_x?extra=1")
+        ok("UI: the add-service screen closes when the player's services change", wt(lambda: "Esc closes" not in tx() and "Spotify" in tx() and "Tidal" in tx(), 8), tx())
+        ok("UI: the new root shows Spotify (play from the Spotify app) and Tidal (not verified)", "Spotify  - play from the Spotify app" in tx() and "Tidal  - not verified" in tx() and tx().count("not verified") == 2, tx())
+        ky(b"g"); ky(b"s"); ky(b"\r")
+        ok("UI: Enter on Spotify says to play from the Spotify app", wt(lambda: "Spotify: play from the Spotify app" in tx(), 4) and "not verified: s sign in" not in tx(), tx()[-200:])
+        ky(b"j"); ky(b"\r")
+        ok("UI: Enter on Tidal offers the same choices", wt(lambda: "Tidal is not verified: s sign in" in tx(), 4), tx()[-200:])
+        ky(b"\x1b", 0.5)
+        cut = len(open(logp).read()); ky(b"C", 0.5); ky(b"\x1b", 0.5)
+        ok("UI: C then Esc closes without a change", wt(lambda: "Esc closes" not in tx() and "Spotify" in tx(), 4), tx())
+        code, rw = quit(); ok("UI: services session quits cleanly", code == 0 and not BAD.search(rw), (code, BAD.search(rw)))
+        srv("/_x?extra=0&manage=ok")
 finally:
     fake.kill(); mdns.kill(); lsdp.kill(); shutil.rmtree(TMP, ignore_errors=True)
 print("\n%d/%d checks passed" % (total - fails, total))
