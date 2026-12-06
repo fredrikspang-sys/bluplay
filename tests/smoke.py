@@ -47,7 +47,7 @@ for _ in range(100):
 
 def env(**kw):
     e = {k: v for k, v in os.environ.items() if not k.startswith("BLUPLAY_") and k not in ("XDG_CONFIG_HOME", "XDG_CACHE_HOME")}
-    e.update(HOME=TMP, LANG="C.UTF-8", LC_ALL="C.UTF-8", ASAN_OPTIONS="detect_leaks=0", BLUPLAY_MDNS_ADDR="127.0.0.1:%d" % DEAD, BLUPLAY_LSDP_ADDR="127.0.0.1:%d" % LDEAD)
+    e.update(HOME=TMP, LANG="C.UTF-8", LC_ALL="C.UTF-8", ASAN_OPTIONS="detect_leaks=0", BLUPLAY_MDNS_ADDR="127.0.0.1:%d" % DEAD, BLUPLAY_LSDP_ADDR="127.0.0.1:%d" % LDEAD, BLUPLAY_WEB_PORT=str(WPORT))
     e.update(kw); return e
 def run(args, timeout=20, **kw):
     p = subprocess.run([BIN] + args, env=env(**kw), stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout)
@@ -58,7 +58,7 @@ try:
     # ---- command line, configuration, discovery
     rc, out, err = run(["--version"]); ok("--version", rc == 0 and out.startswith("bluplay "), (rc, out))
     rc, out, err = run(["--shares", "--host", HOSTARG]); ok("--shares lists the network shares (301 to the settings port followed)", rc == 0 and out.splitlines() == ["\\\\10.0.0.5\\Media\\Music", "\\\\nas.example\\Rock & Roll"], (rc, out, err))
-    rc, out, err = run(["--help"]); ok("--help", rc == 0 and "BLUPLAY_HOST" in out and "--discover" in out, rc)
+    rc, out, err = run(["--help"]); ok("--help", rc == 0 and "BLUPLAY_HOST" in out and "--discover" in out and "--ytm-login" in out, (rc, out))
     rc, out, err = run(["--bogus"]); ok("unknown option -> exit 2", rc == 2 and "unknown option" in err, (rc, err))
     rc, out, err = run(["--status", "--no-discover"]); ok("nothing configured, discovery off -> help message", rc == 1 and "no BluOS player configured" in err and "--host" in err, (rc, err))
     os.makedirs(os.path.join(TMP, "emptybin"), exist_ok=True)
@@ -88,6 +88,176 @@ try:
     rc, out, err = run(["--seek", "100", "--host", HOSTARG]); ok("--seek 100", rc == 0 and 100 <= status()["secs"] <= 102, (rc, err, status()))
     rc, out, err = run(["--seek", "-30", "--host", HOSTARG]); ok("--seek -30 (relative)", rc == 0 and 70 <= status()["secs"] <= 73, (rc, err, status()))
     rc, out, err = run(["--queue", "--host", HOSTARG]); ok("--queue lists 20 tracks", rc == 0 and len(out.strip().splitlines()) == 20, (rc, out[:200]))
+    svc = srv("/Services?schemaVersion=35"); ok("/Services lists YTM when signed in", 'name="YTM"' in svc and "YouTube Music" in svc, svc)
+    srv("/_x?ytm=0"); svc = srv("/Services?schemaVersion=35"); ok("/Services omits YTM when signed out", 'name="YTM"' not in svc, svc)
+    srv("/_x?ytm=1")
+    rc, out, err = run(["--ytm-login", "--host", HOSTARG])
+    YTMURL = "http://127.0.0.1/credentials?service=YTM&noheader=1&schemaVersion=36"
+    ok("--ytm-login when already signed in prints only that", rc == 0 and out == "YouTube Music is already signed in.\n" and err == "" and YTMURL not in out, (rc, out, err))
+    ok("piped --ytm-login has no QR when already signed in", "\033[40m" not in out and "\033[107m" not in out and "\u2588" not in out, out[:200])
+    def pty_out(args, nrows, ncols, timeout=8):   # winsize is set before exec, so the QR fit check cannot race
+        master, slave = pty.openpty()
+        fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", nrows, ncols, 0, 0))
+        p = subprocess.Popen([BIN] + args, env=env(TERM="xterm-256color"), stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
+        os.close(slave)
+        data = b""
+        end = time.time() + timeout
+        while time.time() < end and p.poll() is None:
+            r, _, _ = select.select([master], [], [], 0.05)
+            if not r: continue
+            try: d = os.read(master, 65536)
+            except OSError: break
+            if not d: break
+            data += d
+        if p.poll() is None: p.kill()
+        while True:
+            r, _, _ = select.select([master], [], [], 0.02)
+            if not r: break
+            try: d = os.read(master, 65536)
+            except OSError: break
+            if not d: break
+            data += d
+        code = p.wait(timeout=2)
+        os.close(master)
+        return data.decode("utf-8", "replace"), code
+    srv("/_x?ytm=0")
+    wide, wc = pty_out(["--ytm-login", "--host", HOSTARG], 50, 100)
+    wurl = wide.splitlines()[0] if wide.strip() else ""
+    ok("--ytm-login on a tty prints the LAN URL then a QR", wurl.startswith("http://127.0.0.1:") and "credentials?" not in wurl and "\033[40m" in wide and "\033[107m" in wide and "YouTube Music is already signed in" not in wide and "Waiting" in wide, (wc, wide[:240]))
+    narrow, nc = pty_out(["--ytm-login", "--host", HOSTARG], 10, 40)
+    nurl = next((ln for ln in narrow.splitlines() if ln.startswith("http://")), "")
+    ok("--ytm-login on a tiny tty prints only the LAN URL", nurl.startswith("http://127.0.0.1:") and "credentials?" not in narrow and "\033[40m" not in narrow and "\033[107m" not in narrow and "YouTube Music is already signed in" not in narrow and "Waiting" in narrow, (nc, narrow[:240]))
+    srv("/_x?ytm=1")
+    signed, sc = pty_out(["--ytm-login", "--host", HOSTARG], 50, 100)
+    ok("--ytm-login on a tty skips the URL and QR when already signed in", sc == 0 and signed.splitlines() == ["YouTube Music is already signed in."] and "\033[40m" not in signed and YTMURL not in signed, (sc, signed[:200]))
+    logp = os.path.join(TMP, "req.log"); log_before = os.path.getsize(logp)
+    rc, out, err = run(["--qr"])
+    ok("--qr needs a value", rc == 2 and "needs a value" in err, (rc, err))
+    rc, out, err = run(["--qr", "Z" * 300])
+    ok("--qr rejects text past version 10", rc == 1 and out == "" and "too long" in err, (rc, out, err))
+    ok("--qr does not contact the player", os.path.getsize(logp) == log_before, "")
+    try:
+        import segno
+    except ImportError:
+        segno = None
+    try:
+        from PIL import Image
+        import zxingcpp
+    except ImportError:
+        Image = zxingcpp = None
+    if segno is None and zxingcpp is None:
+        print("skip QR decode tests (python modules segno / pillow / zxing-cpp not installed)")
+    else:
+        def qr_mods(text):
+            rows = []
+            for line in text.splitlines():
+                mods, color, spaces, i, ok = [], None, 0, 0, True
+                while i < len(line):
+                    if line[i] == "\033" and i + 1 < len(line) and line[i + 1] == "[":
+                        j = line.find("m", i + 2)
+                        if j < 0 or spaces % 2: ok = False; break
+                        if spaces:
+                            if color is None: ok = False; break
+                            mods.extend([color] * (spaces // 2)); spaces = 0
+                        seq = line[i + 2:j]
+                        color = 1 if seq == "40" else 0 if seq in ("107", "47") else None if seq in ("0", "") else "bad"
+                        if color == "bad": ok = False; break
+                        i = j + 1; continue
+                    if line[i] == " ":
+                        spaces += 1; i += 1; continue
+                    ok = None; break  # not a QR line
+                else:
+                    if spaces % 2 or (spaces and color is None): ok = False
+                    elif spaces: mods.extend([color] * (spaces // 2))
+                if ok is None: continue
+                if not ok or not mods: return None, None
+                rows.append(mods)
+            if not rows: return None, None
+            if len(rows) < 21 or any(len(r) != len(rows[0]) for r in rows): return None, None
+            n = len(rows) - 8
+            return rows, [row[4:4 + n] for row in rows[4:4 + n]]
+        def check_qr(label, text, min_ver):
+            rc, out, err = run(["--qr", text])
+            full, core = qr_mods(out) if rc == 0 else (None, None)
+            ver = (len(core) - 17) // 4 if core else 0
+            good = rc == 0 and core is not None and ver >= min_ver
+            detail = "v%d rc=%s" % (ver, rc)
+            if good and segno is not None:
+                q = segno.make(text, error="l", mode="byte", boost_error=False, micro=False)
+                ref = [[1 if c else 0 for c in row] for row in q.matrix_iter(scale=1, border=0)]
+                good = list(map(list, ref)) == core and q.version == ver and str(q.error) in ("L", "l", "ERROR_LEVEL_L")
+                detail = "segno v%s mask %s err %s" % (q.version, q.mask, q.error)
+            if good and zxingcpp is not None:
+                h, w = len(full), len(full[0]); scale = 8
+                im = Image.new("L", (w * scale, h * scale), 255); px = im.load()
+                for y in range(h):
+                    for x in range(w):
+                        if full[y][x]:
+                            for dy in range(scale):
+                                for dx in range(scale): px[x * scale + dx, y * scale + dy] = 0
+                hit = zxingcpp.read_barcode(im)
+                good = bool(hit and hit.text == text and hit.ec_level == "L")
+                if not good: detail = "zxing %r %s" % (getattr(hit, "text", None), getattr(hit, "ec_level", None))
+            ok(label, good, (detail, err))
+        check_qr("QR v1 matches", "hi", 1)
+        check_qr("QR v5 (longer than an IPv4 sign-in URL)", "http://192.168.1.50/credentials?service=YTM&noheader=1&schemaVersion=36&playnum=1", 5)
+        check_qr("QR v7 (long hostname, version info)", "http://" + ("h" * 66) + "/credentials?service=YTM&noheader=1&schemaVersion=36&playnum=1", 7)
+        check_qr("QR v10 (unequal blocks)", "K" * 231, 10)
+        check_qr("QR of the IPv4 sign-in URL", YTMURL, 4)
+    srv("/_x?ytm=0")
+    log_before_login = open(logp).read() if os.path.exists(logp) else ""
+    t_login = time.time()
+    lp = subprocess.Popen([BIN, "--ytm-login", "--host", HOSTARG], env=env(), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    login_out = ""
+    end_login = time.time() + 8
+    while time.time() < end_login and "Waiting" not in login_out:
+        line = lp.stdout.readline()
+        if not line: break
+        login_out += line
+    login_url = login_out.splitlines()[0] if login_out else ""
+    redir_ok = False
+    if login_url.startswith("http://127.0.0.1:"):
+        import http.client
+        try:
+            u = urllib.parse.urlparse(login_url)
+            conn = http.client.HTTPConnection(u.hostname, u.port or 80, timeout=3)
+            conn.request("GET", u.path or "/")
+            resp = conn.getresponse(); loc = resp.getheader("Location") or ""
+            redir_ok = resp.status in (301, 302, 303) and loc.endswith("/fake-google")
+            conn.close()
+        except Exception:
+            redir_ok = False
+    srv("/_x?ytm=1")
+    login_rest, login_err = lp.communicate(timeout=20)
+    log_after_login = open(logp).read() if os.path.exists(logp) else ""
+    posted = "POST /credentials" in log_after_login[len(log_before_login):]
+    ok("--ytm-login waits, then reports sign-in", lp.returncode == 0 and login_url.startswith("http://127.0.0.1:") and "credentials?" not in login_url
+       and "Waiting" in login_out and "YouTube Music signed in." in (login_rest or "") and time.time() - t_login < 20
+       and posted and redir_ok, (lp.returncode, login_url, login_out, login_rest, login_err, posted, redir_ok))
+    ok("--ytm-login listener 302s to the Google URL from sovi://redirect", redir_ok, (login_url, redir_ok))
+    srv("/Add?playnow=1&file=" + urllib.parse.quote("YTM:tracks/DYrByNjvhXQ"))
+    rc, out, err = run(["--status", "--host", HOSTARG])
+    ok("--status shows a YTM title and AAC 256 kbps", rc == 0 and "Tatry we mgle" in out and "AAC 256 kbps" in out, (rc, out, err))
+    srv("/_x?resetq=20&song=0&state=play&vol=40"); srv("/_x?ytm=1"); srv("/_x?sleep=0")
+
+    # ---- --add-service: URL of the player's Music Services page, waits for /Services to change (never POSTs)
+    logp = os.path.join(TMP, "req.log")
+    for mg, want in (("sovi", "http://127.0.0.1:%d/services?noheader=1&schemaVersion=36" % WPORT), ("ok", "http://127.0.0.1:%d/services?noheader=1&schemaVersion=35" % WPORT)):
+        srv("/_x?extra=0&manage=" + mg)
+        cut = len(open(logp).read())
+        ap = subprocess.Popen([BIN, "--add-service", "--host", HOSTARG], env=env(), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        aurl = ap.stdout.readline().strip()
+        page = urllib.request.urlopen(aurl, timeout=5).read().decode() if aurl.startswith("http://127.0.0.1:") else ""
+        time.sleep(0.3); srv("/_x?extra=1")
+        import threading; tm = threading.Timer(15, ap.kill); tm.start()
+        aout = ap.stdout.read(); aerr = ap.stderr.read(); ap.wait(); tm.cancel()   # the rest of stdout, after the URL line
+        aout = "".join(["%s\n" % aurl, aout])
+        newlog = open(logp).read()[cut:]
+        ok("--add-service prints the Music Services URL (%s)" % ("sovi:// ignored, default page" if mg == "sovi" else "unwrapped from /redirectToCp"), aurl == want and "Music Services" in page, (aurl, want, page))
+        ok("--add-service (%s) waits, re-reads /Services and lists the new services" % mg, ap.returncode == 0 and "Waiting" in aout and "Streaming services:" in aout
+           and "Spotify" in aout and "Tidal" in aout and "TuneIn" in aout and "YouTube Music" in aout and "sovi" not in aout + aerr, (ap.returncode, aout, aerr))
+        ok("--add-service only reads (no POST, no /credentials, no sovi)", "POST" not in newlog and "/credentials" not in newlog and "sovi" not in newlog and "/Services" in newlog, newlog)
+    srv("/_x?extra=0&manage=ok")
 
     # ---- full-screen UI in a pseudo-terminal
     if pyte is None:
@@ -125,7 +295,7 @@ try:
             with open(os.environ["SMOKE_SCREEN"], "w") as f: f.write("\n".join(l.rstrip() for l in scr.display) + "\n")
         ok("UI: title line shows playing track", "Track 1" in scr.display[0], scr.display[0])
         ok("UI: progress bar on status line", re.search(r" \[ {5,}\] +\d+:\d\d/3:20 ", scr.display[1]) and (lambda r, e: r[e - 1].bg == "bcbcbc" and r[e - 1].underscore and r[e].bg == "bcbcbc")(scr.buffer[1], scr.display[1].index("] ")) and all(scr.buffer[y][x].bg == "bcbcbc" and scr.buffer[y][x].fg == "000000" for y in (0, 1) for x in (0, cols - 2)) and scr.buffer[3][0].bg == "default", scr.display[1])
-        key(b"?"); ok("UI: ? shows help", "bluplay 0.4.0 - help" in text() and "multi-select" in text().lower(), text())
+        key(b"?"); ok("UI: ? shows help", "bluplay 0.4.0 - help" in text() and "multi-select" in text().lower() and "YouTube Music" in text() and "love" in text().lower(), text())
         key(b"x"); ok("UI: any key closes help", "Queue (20)" in text(), text())
         key(b"G"); ok("UI: G lists other players", wait(lambda: "1 [ ] Kitchen" in scr.display[-1] and "Living Room" not in scr.display[-1], 6), scr.display[-1])
         key(b"1"); ok("UI: 1 groups Kitchen", wait(lambda: "1 [x] Kitchen" in scr.display[-1]) and 'slave id="127.0.0.2"' in srv("/SyncStatus"), scr.display[-1])
@@ -274,12 +444,13 @@ try:
             os.kill(pid, signal.SIGKILL); os.waitpid(pid, 0); code = "hung"
         ok("UI: q quits cleanly (exit 0, no sanitizer report)", code == 0 and not BAD.search(raw[0]), (code, BAD.search(raw[0])))
 
-        def session(**kw):   # a fresh UI instance; returns (screen text getter, key sender, quit -> (exit code, raw output))
+        def session(ui_rows=None, ui_cols=None, **kw):   # a fresh UI instance; returns (screen text getter, key sender, quit -> (exit code, raw output))
+            ur = rows if ui_rows is None else ui_rows; uc = cols if ui_cols is None else ui_cols
             pid, fd = pty.fork()
             if pid == 0:
                 os.execve(BIN, [BIN, "--host", HOSTARG], dict(env(**kw), TERM="xterm-256color"))
-            fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
-            sc = pyte.Screen(cols, rows); st = pyte.ByteStream(sc); rw = [b""]
+            fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", ur, uc, 0, 0))
+            sc = pyte.Screen(uc, ur); st = pyte.ByteStream(sc); rw = [b""]
             def pm(t):
                 end = time.time() + t
                 while time.time() < end:
@@ -414,6 +585,221 @@ try:
         ok("--sleep-fade bad value -> exit 2", rc == 0 and rc2 == 2 and "invalid sleep_fade" in err2, (rc, rc2, err2))
         ok("sleep: volume never set above the original in any session", all(v <= 40 for v in levels(rlog().splitlines())), "")
         srv("/_x?sleep=0")
+        srv("/_x?resetq=20&song=0&state=play&vol=40&fixed=0"); srv("/_x?ytm=1")
+        sc, tx, wt, ky, quit = session()
+        ok("UI: YTM session starts", wt(lambda: "Queue (20)" in tx() and "Alpha" in tx(), 10), tx())
+        ky(b"F"); ok("UI: F with no love action", wt(lambda: "No love action" in tx()), tx()[-200:])
+        ky(b"h"); ok("UI: library root offers YouTube Music", wt(lambda: "Artists" in tx() and "YouTube Music" in tx() and "Sign in" not in tx()), tx())
+        ok("UI: library root lists streaming services", "Qobuz" in tx() and "TuneIn" in tx() and "Radio Paradise" in tx() and "YouTube Music" in tx(), tx())
+        ky(b"g"); ky(b"q"); ky(b"\r"); ky(b"b")
+        ok("UI: Qobuz home", wt(lambda: "New Albums" in tx() and "Example Album" in tx(), 8), tx())
+        ky(b"g"); ky(b"e"); ky(b"\r")
+        ok("UI: Qobuz album opens browseContext", wt(lambda: "Play all" in tx() and "Example Album" in tx() and "Example Song" in tx(), 8), tx())
+        ky(b"h"); ky(b"f"); ok("UI: f in Qobuz asks for a search", wt(lambda: "Search Qobuz" in tx()), tx()[-160:])
+        cut = len(open(os.path.join(TMP, "req.log")).read()); ky(b"test"); ky(b"\r")
+        ok("UI: without /ui/Search, Qobuz falls back to its catalog search once (the mock answers 404 like firmware 4.18) and chains nothing",
+           wt(lambda: "Search failed" in tx(), 8) and "/Search?service=Qobuz" in open(os.path.join(TMP, "req.log")).read()[cut:]
+           and "/RadioBrowse" not in open(os.path.join(TMP, "req.log")).read()[cut:] and "/Browse?key" not in open(os.path.join(TMP, "req.log")).read()[cut:], tx()[-200:])
+        ky(b"h"); ky(b"h"); ky(b"h"); ky(b"g"); ky(b"t"); ky(b"\r")
+        ok("UI: TuneIn home", wt(lambda: "For You" in tx() and "Favorites" in tx(), 8), tx())
+        ky(b"g"); ky(b"f"); ky(b"\r"); ok("UI: TuneIn shelf lists a station", wt(lambda: "Example Station" in tx(), 8), tx())
+        cut = len(open(os.path.join(TMP, "req.log")).read()); ky(b"\r")
+        ok("UI: TuneIn station plays via /Play", wt(lambda: "/Play?" in open(os.path.join(TMP, "req.log")).read()[cut:] and "TuneIn" in open(os.path.join(TMP, "req.log")).read()[cut:], 6), open(os.path.join(TMP, "req.log")).read()[cut:][-300:])
+        ky(b"h"); ky(b"f"); ok("UI: f in TuneIn asks for a search", wt(lambda: "Search stations" in tx()), tx()[-160:])
+        ky(b"news"); ky(b"\r"); ok("UI: TuneIn search lists stations", wt(lambda: "News Radio" in tx() or "Stations" in tx(), 8), tx())
+        ky(b"h"); ky(b"h"); ky(b"g"); ky(b"r"); ky(b"j"); ky(b"\r")
+        ok("UI: Radio Paradise home", wt(lambda: "The Main Mix" in tx(), 8), tx())
+        cut = len(open(os.path.join(TMP, "req.log")).read()); ky(b"g"); ky(b"t"); ky(b"\r")
+        ok("UI: Radio Paradise plays via /Play", wt(lambda: "/Play?" in open(os.path.join(TMP, "req.log")).read()[cut:] and "RadioParadise" in open(os.path.join(TMP, "req.log")).read()[cut:], 6), open(os.path.join(TMP, "req.log")).read()[cut:][-300:])
+        ky(b"f"); ok("UI: Radio Paradise has no search", wt(lambda: "No search for Radio Paradise" in tx(), 4), tx()[-160:])
+        ky(b"h"); ky(b"g"); ky(b"r"); ky(b"\r")
+        ok("UI: Airable home (Radio)", wt(lambda: "Most popular stations" in tx(), 8), tx())
+        ky(b"h"); ky(b"g"); ky(b"y")
+        def ysel():
+            return next((sc.display[y] for y in range(3, rows - 1) if sc.buffer[y][0].reverse), "")
+        ok("UI: g+y selects YouTube Music", wt(lambda: "YouTube Music" in ysel()), ysel())
+        ky(b"\r"); ok("UI: YTM home", wt(lambda: "Library" in tx() and "Speed dial" in tx() and "Mixed for you" in tx() and "Tatry we mgle" not in tx() and "Sign out of YouTube Music" in tx(), 8), tx())
+        ky(b"g"); ky(b"l"); ky(b"\r")
+        ok("UI: Library opens YTM Favourites", wt(lambda: "Liked song" in tx(), 8), tx())
+        ky(b"h"); ky(b"g"); ky(b"s"); ky(b"\r")
+        ok("UI: Speed dial shelf lists tracks and cards", wt(lambda: "Tatry we mgle" in tx() and "Extra track" in tx() and "Quiet Ocean" in tx() and "Refleksjon" in tx(), 8), tx())
+        ky(b"g"); ky(b"t"); ky(b"\r")
+        ok("UI: Enter plays a YTM track (title + AAC)", wt(lambda: "Tatry we mgle" in sc.display[0] and "AAC 256 kbps" in sc.display[1], 8), (sc.display[0], sc.display[1]))
+        ky(b"F"); ok("UI: F loves the YTM track", wt(lambda: "Saved to liked songs" in tx(), 6) and "DYrByNjvhXQ" in srv("/_x?loved=1"), (tx()[-200:], srv("/_x?loved=1")))
+        rlog = lambda: open(os.path.join(TMP, "req.log")).read()
+        cut = len(rlog()); n0 = qlen(); ky(b"a")
+        ok("UI: a queues a YTM track (playnow=-1)", wt(lambda: qlen() == n0 + 1 and "playnow=-1" in rlog()[cut:], 6), (n0, qlen(), rlog()[cut:][-240:]))
+        ky(b"g"); ky(b"q"); ky(b"\r")
+        ok("UI: album card opens browseContext (Play all and Shuffle)", wt(lambda: "Play all" in tx() and "Shuffle" in tx() and "Quiet Ocean" in tx(), 8), tx())
+        ok("UI: album opened via browseContext not /Albums screen", "/ui/browseContext?" in rlog() and "type=Album" in rlog() and "url=" in rlog() and "not a screen" not in tx(), rlog()[-500:])
+        cut = len(rlog()); ky(b"g"); ky(b"p"); ky(b"\r")
+        ok("UI: Play all calls the album player-link", wt(lambda: "shuffle=0" in rlog()[cut:] or "albumid=" in rlog()[cut:], 6), rlog()[cut:][-300:])
+        ky(b"h"); ky(b"g"); ky(b"r"); ky(b"\r")
+        ok("UI: playlist card opens browseContext", wt(lambda: "Play all" in tx() and "Refleksjon" in tx(), 8), tx())
+        ok("UI: playlist opened via browseContext", "/ui/browseContext?" in rlog() and "type=Playlist" in rlog() and "not a screen" not in tx(), rlog()[-500:])
+        cut = len(rlog()); ky(b"g"); ky(b"p"); ky(b"\r")
+        ok("UI: playlist Play all uses /Load", wt(lambda: "/Load?" in rlog()[cut:] and "service=YTM" in rlog()[cut:], 6), rlog()[cut:][-300:])
+        ky(b"h"); ky(b"h"); ky(b"f"); ok("UI: f in YTM asks for a search", wt(lambda: "Search YouTube Music" in tx()), tx()[-120:])
+        ky(b"tatry"); ky(b"\r"); ok("UI: YTM search lists Tatry", wt(lambda: "Search 'tatry'" in sc.display[2] and "Tatry we mgle" in tx(), 8), tx())
+        cut = len(rlog()); ky(b"\r")
+        ok("UI: YTM search plays via /Add", wt(lambda: "topresults" in rlog() and "/RadioBrowse?" in rlog() and "/Add?" in rlog()[cut:] and "DYrByNjvhXQ" in rlog()[cut:], 6), rlog()[cut:][-300:])
+        ky(b"h"); ky(b"\x1b[F"); ky(b"\r", 0.3)
+        ok("UI: sign-out shows the credentials URL", wt(lambda: "credentials?service=YTM" in tx(), 4), tx()[-160:])
+        srv("/_x?ytm=0")
+        ok("UI: sign-out completes", wt(lambda: "Signed out of YouTube Music" in tx(), 8), tx()[-200:])
+        ok("UI: root offers sign-in after sign-out", wt(lambda: "Sign in to YouTube Music" in tx() and "Qobuz" in tx() and "TuneIn" in tx(), 4), tx())
+        code, rw = quit(); ok("UI: YTM session quits cleanly", code == 0 and not BAD.search(rw), (code, BAD.search(rw)))
+        srv("/_x?ytm=0")
+        sc, tx, wt, ky, quit = session(ui_rows=50, ui_cols=110)
+        ok("UI: signed-out start", wt(lambda: "Alpha" in tx(), 10), tx()[:200])
+        ky(b"h"); ok("UI: root offers sign-in", wt(lambda: "Sign in to YouTube Music" in tx(), 6), tx())
+        ky(b"g"); ky(b"s"); ky(b"\r", 0.3)
+        ok("UI: sign-in shows the LAN listener URL", wt(lambda: "Sign in (Esc cancels): http://127.0.0.1:" in tx(), 4), tx()[-200:])
+        def qr_paint():
+            ndark = nquiet = 0; dark = quiet = None
+            for y in range(len(sc.display)):
+                for x in range(len(sc.display[y])):
+                    c = sc.buffer[y][x]
+                    if c.data != " ": continue
+                    if c.bg == "black":
+                        ndark += 1
+                        if dark is None: dark = c
+                    elif c.bg in ("brightwhite", "white"):
+                        nquiet += 1
+                        if quiet is None: quiet = c
+            return ndark, nquiet, dark, quiet
+        ndark, nquiet, dark, quiet = qr_paint()
+        ok("UI: sign-in QR is black modules on a white quiet zone", ndark > 80 and nquiet > 80 and dark is not None and dark.bg == "black"
+           and quiet is not None and quiet.bg == "brightwhite", (ndark, nquiet, getattr(dark, "fg", None), getattr(dark, "bg", None), getattr(quiet, "fg", None), getattr(quiet, "bg", None)))
+        srv("/_x?ytm=1")
+        ok("UI: sign-in opens YouTube Music", wt(lambda: "Signed in to YouTube Music" in tx() and "Speed dial" in tx(), 8), tx()[-240:])
+        code, rw = quit(); ok("UI: sign-in session quits cleanly", code == 0 and not BAD.search(rw), (code, BAD.search(rw)))
+        srv("/_x?ytm=0")
+        sc, tx, wt, ky, quit = session(ui_rows=12, ui_cols=80)
+        ok("UI: 12x80 starts", wt(lambda: "Alpha" in tx(), 10), tx()[:240])
+        ky(b"h"); ok("UI: 12x80 root offers sign-in", wt(lambda: "Sign in to YouTube Music" in tx(), 6), tx())
+        ky(b"g"); ky(b"s"); ky(b"\r", 0.4)
+        def qr_bg():
+            for y in range(len(sc.display)):
+                for x in range(len(sc.display[y])):
+                    c = sc.buffer[y][x]
+                    if c.data == " " and c.bg in ("black", "brightwhite", "white"): return True
+            return False
+        ok("UI: terminal too small for the QR shows the URL only", wt(lambda: "Sign in (Esc cancels): http://127.0.0.1:" in tx(), 4) and not qr_bg(), tx()[-200:])
+        code, rw = quit(); ok("UI: tiny sign-in session quits cleanly", code == 0 and not BAD.search(rw), (code, BAD.search(rw)))
+        srv("/_x?ytm=1")
+        # ---- streaming roots: unverified marks, Spotify, add service
+        srv("/_x?resetq=20&song=0&state=play&vol=40&fixed=0"); srv("/_x?ytm=1&extra=0&manage=ok")
+        sc, tx, wt, ky, quit = session(ui_rows=50, ui_cols=130)
+        ok("UI: services session starts", wt(lambda: "Queue (20)" in tx() and "Alpha" in tx(), 10), tx())
+        ky(b"h"); ok("UI: root lists the services in the player's order", wt(lambda: "TuneIn" in tx() and "Qobuz" in tx()), tx())
+        def at(n): return next((y for y, l in enumerate(sc.display) if ("/ " + n) in l), -1)
+        order = [at(n) for n in ("TuneIn", "Qobuz", "Radio  ", "Radio Paradise", "YouTube Music")]
+        ok("UI: the order is the player's (TuneIn, Qobuz, Radio, Radio Paradise, YouTube Music)", all(y >= 0 for y in order) and order == sorted(order) and len(set(order)) == 5, order)
+        ok("UI: only the account service Qobuz is marked 'not verified'", tx().count("not verified") == 1 and "Qobuz  - not verified" in tx() and "TuneIn  - not" not in tx() and "YouTube Music  - not" not in tx(), tx())
+        ky(b"g"); ky(b"q"); ky(b"\r")
+        ok("UI: Enter on an unverified service offers sign in or browse anyway", wt(lambda: "Qobuz is not verified: s sign in  b browse anyway" in tx(), 4), tx()[-200:])
+        ky(b"\x1b", 0.5)
+        ok("UI: Esc cancels the offer", wt(lambda: "not verified: s sign in" not in tx() and "New Albums" not in tx(), 4), tx()[-200:])
+        cut = len(open(logp).read()); ky(b"\r"); ky(b"s", 0.5)
+        ok("UI: s shows the player's own sign-in page URL (no sovi, no POST)", wt(lambda: "Sign in to Qobuz (Esc closes): http://127.0.0.1:%d/credentials?service=Qobuz&noheader=1" % WPORT in tx(), 4) and "sovi" not in tx(), tx()[-200:])
+        def qr_dark():
+            return sum(1 for y in range(len(sc.display)) for x in range(len(sc.display[y])) if sc.display[y][x] == " " and sc.buffer[y][x].bg == "black")
+        ok("UI: the sign-in page is also shown as a QR", qr_dark() > 80, qr_dark())
+        ky(b"\x1b", 0.5)
+        ok("UI: Esc closes it and nothing was posted", wt(lambda: "Esc closes" not in tx(), 4) and "POST" not in open(logp).read()[cut:], open(logp).read()[cut:])
+        ky(b"\r"); ky(b"b")
+        ok("UI: b browses an unverified service anyway", wt(lambda: "New Albums" in tx() and "Example Album" in tx(), 8), tx())
+        ky(b"h")
+        ky(b"C", 0.5)
+        ok("UI: C shows the Music Services URL as text and QR", wt(lambda: "Add a service (Esc closes): http://127.0.0.1:%d/services?noheader=1&schemaVersion=35" % WPORT in tx(), 4) and qr_dark() > 80 and "sovi" not in tx(), tx()[-200:])
+        srv("/_x?extra=1")
+        ok("UI: the add-service screen closes when the player's services change", wt(lambda: "Esc closes" not in tx() and "Spotify" in tx() and "Tidal" in tx(), 8), tx())
+        ok("UI: the new root shows Spotify (play from the Spotify app) and Tidal (not verified)", "Spotify  - play from the Spotify app" in tx() and "Tidal  - not verified" in tx() and tx().count("not verified") == 2, tx())
+        ky(b"g"); ky(b"s"); ky(b"\r")
+        ok("UI: Enter on Spotify says to play from the Spotify app", wt(lambda: "Spotify: play from the Spotify app" in tx(), 4) and "not verified: s sign in" not in tx(), tx()[-200:])
+        ky(b"j"); ky(b"\r")
+        ok("UI: Enter on Tidal offers the same choices", wt(lambda: "Tidal is not verified: s sign in" in tx(), 4), tx()[-200:])
+        ky(b"\x1b", 0.5)
+        cut = len(open(logp).read()); ky(b"C", 0.5); ky(b"\x1b", 0.5)
+        ok("UI: C then Esc closes without a change", wt(lambda: "Esc closes" not in tx() and "Spotify" in tx(), 4), tx())
+        code, rw = quit(); ok("UI: services session quits cleanly", code == 0 and not BAD.search(rw), (code, BAD.search(rw)))
+        srv("/_x?extra=0&manage=ok")
+
+        # ---- the live-style YTM home and search (sanitised captures of a real player in tests/fixtures)
+        srv("/_x?resetq=20&song=0&state=play&vol=40&fixed=0"); srv("/_x?ytm=1&extra=0&live=1&cancel=0&searchlag=0&more=0")
+        sc, tx, wt, ky, quit = session(ui_rows=60, ui_cols=120, TZ="Europe/Oslo")
+        ok("UI: live session starts", wt(lambda: "Queue (20)" in tx() and "Alpha" in tx(), 10), tx())
+        ky(b"h"); ky(b"g"); ky(b"y"); ky(b"\r")
+        ok("UI: live home arrives as shelves", wt(lambda: "Mixed for you" in tx() and "Speed dial" in tx(), 8), tx())
+        hdrs = srv("/_x?uih=/ui/browseMenuGroup")
+        ok("UI: every /ui/ request carries the x-sovi headers (schema 7, api 35, zone, context {v:1,Ss:YTM})",
+           "schema=7;api=35;tz=Europe/Oslo;ctx={\"v\":1,\"Ss\":\"YTM\"}" in hdrs, hdrs)
+        t = tx()
+        ok("UI: home has a Library entry and no All/Music/Podcasts filter chips", "/ Library" in t and "Music  - selected" not in t and "Podcasts" not in t, t[:800])
+        ok("UI: opening the home sends no /ui/action", "/ui/action" not in rlog(), [u for u in rlog() if "ui/action" in u])
+        ok("UI: song rows show the duration", "Example Item 1  - 3:43" in t, t[:900])
+        ok("UI: a shelf of covers shows four, then View All (8)", re.search(r"Example Item 9\b", t) and not re.search(r"Example Item 10\b", t) and "View All (8)" in t, t)
+        ok("UI: shelf covers show the artist", "Example Item 6  - Test Artist" in t, t[:1200])
+        ky(b"/"); ky(b"View All (8)"); ky(b"\r"); ky(b"\r")
+        ok("UI: View All opens the full section", wt(lambda: "Example Item 88  - Test Artist - 11 Tracks" in tx() and "Albums for you" not in tx() or "Example Item 88" in tx(), 8), tx())
+        ky(b"h"); ky(b"h") if "Mixed for you" not in tx() else None
+        ok("UI: back on the home", wt(lambda: "Mixed for you" in tx(), 6), tx())
+        cut = len(rlog()); ky(b"/"); ky(b"Example Item 1\r"); ky(b"\r")
+        ok("UI: Enter on a song plays the plain /Add (not /ui/prf)", wt(lambda: "/Add?playnow=1&file=YTM" in rlog()[cut:] and "/ui/prf" not in rlog()[cut:], 6), rlog()[cut:][-300:])
+        ky(b"/", 0.3); ky(b"\x1b", 0.4)
+
+        ky(b"f"); ok("UI: f asks for a search", wt(lambda: "Search YouTube Music" in tx(), 4), tx()[-160:])
+        cut = len(rlog()); ky(b"example"); ky(b"\r")
+        ok("UI: search results come in titled sections", wt(lambda: all(w in tx() for w in ("Top Results", "Albums", "Artists", "Playlists", "Songs", "Podcasts", "Episodes")), 10), tx())
+        t = tx(); log = rlog()[cut:]
+        ok("UI: search uses /ui/Search?forService=YTM&q= and nothing chained after it", "/ui/Search?forService=YTM&q=example" in log and "/RadioBrowse" not in log and "/Browse?key" not in log, log)
+        shdr = srv("/_x?uih=/ui/Search")
+        ok("UI: the search request carries the headers with the service context", "schema=7;api=35;tz=Europe/Oslo;ctx={\"v\":1,\"Ss\":\"YTM\"}" in shdr, shdr)
+        ok("UI: artists are marked, songs show artist and duration", "Example Artist 1  - artist" in t and "Example Song 1  - Example Artist 1 - Example Album 1" in t
+           and "Example Album 1  - Example Artist 1 - 9 Tracks" in t, t)
+        ok("UI: the service switch of the result screen is not offered as filters", "TuneIn" not in t and "Qobuz" not in t, t)
+        ok("UI: sections with more have View All", t.count("View All") >= 4, t.count("View All"))
+        ky(b"h")
+        # Esc cancels a search in flight, without a fallback request
+        srv("/_x?searchlag=3"); cut = len(rlog()); ky(b"f"); ky(b"example"); ky(b"\r", 0.3)
+        ok("UI: Searching... is shown at once", wt(lambda: "Searching... (Esc cancels)" in tx(), 2), tx()[-160:])
+        t0 = time.time(); ky(b"\x1b", 0.2)
+        ok("UI: Esc cancels the search in flight", wt(lambda: "Search cancelled" in tx(), 2) and time.time() - t0 < 2.5, tx()[-160:])
+        time.sleep(3.2); ok("UI: a cancelled search does not fall back", "/RadioBrowse" not in rlog()[cut:], rlog()[cut:])
+        srv("/_x?searchlag=0")
+        # "context canceled" is retried once after ~300 ms, then shown
+        srv("/_x?cancel=1"); cut = len(rlog()); ky(b"f"); ky(b"example"); ky(b"\r")
+        ok("UI: a context-canceled answer is retried once and then succeeds", wt(lambda: "Top Results" in tx(), 10) and rlog()[cut:].count("/ui/Search?forService=YTM") == 2, (rlog()[cut:], tx()[-120:]))
+        ky(b"h"); srv("/_x?cancel=5"); cut = len(rlog()); ky(b"f"); ky(b"example"); ky(b"\r")
+        ok("UI: a persistent context-canceled error is shown after the one retry, with no fallback", wt(lambda: "context canceled" in tx() and "Search failed" in tx(), 10)
+           and rlog()[cut:].count("/ui/Search?forService=YTM") == 2 and "/RadioBrowse" not in rlog()[cut:], (rlog()[cut:], tx()[-160:]))
+        srv("/_x?cancel=0")
+        # nextLink: More... appends the next page
+        srv("/_x?more=1"); ky(b"f"); ky(b"example"); ky(b"\r")
+        ok("UI: a nextLink shows More...", wt(lambda: "More..." in tx(), 10), tx())
+        ky(b"/"); ky(b"More\r"); ky(b"\r"); ky(b"h")   # Enter on More..., then h clears the filter
+        ok("UI: More... appends the next page in place", wt(lambda: "Example Song 6" in tx() and "Example Song 7" in tx() and "More..." not in tx(), 6), tx())
+        mhdr = srv("/_x?uih=/ui/more")
+        ok("UI: the nextLink request carries the inherited service context", "schema=7;api=35;tz=Europe/Oslo;ctx={\"v\":1,\"Ss\":\"YTM\"}" in mhdr, mhdr)
+        srv("/_x?more=0")
+        def to_root():
+            for _ in range(5): ky(b"h", 0.2)
+        # Qobuz answers /ui/Search itself
+        to_root(); ky(b"g"); ky(b"q"); ky(b"\r"); ky(b"b")
+        ok("UI: Qobuz opens (browse anyway)", wt(lambda: "New Albums" in tx(), 8), tx())
+        cut = len(rlog()); ky(b"f"); ky(b"test"); ky(b"\r")
+        ok("UI: Qobuz search uses /ui/Search and shows its sections", wt(lambda: "Example Qobuz Song  - Test Artist - 2:01" in tx() and "Albums" in tx(), 8)
+           and "/ui/Search?forService=Qobuz" in rlog()[cut:] and "/Search?service=Qobuz" not in rlog()[cut:], (rlog()[cut:], tx()[-200:]))
+        # a listed service whose /ui/Search answer is empty falls back to its own catalog search, once
+        to_root(); ky(b"g"); ky(b"t"); ky(b"\r")
+        ok("UI: TuneIn opens", wt(lambda: "For You" in tx(), 8), tx())
+        cut = len(rlog()); ky(b"f"); ky(b"news"); ky(b"\r")
+        ok("UI: an empty /ui/Search answer falls back to the catalog search once", wt(lambda: "News Radio" in tx() or "Stations" in tx(), 8)
+           and "/ui/Search?forService=TuneIn" in rlog()[cut:] and rlog()[cut:].count("/RadioBrowse") == 1 and "/Browse?key" not in rlog()[cut:], rlog()[cut:])
+        ok("UI: the live session never sent /ui/action", "/ui/action" not in rlog(), [u for u in rlog() if "ui/action" in u])
+        code, rw = quit(); ok("UI: live session quits cleanly", code == 0 and not BAD.search(rw), (code, BAD.search(rw)))
+        srv("/_x?live=0&cancel=0&searchlag=0&more=0")
 finally:
     fake.kill(); mdns.kill(); lsdp.kill(); shutil.rmtree(TMP, ignore_errors=True)
 print("\n%d/%d checks passed" % (total - fails, total))

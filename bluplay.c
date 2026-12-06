@@ -1,8 +1,9 @@
 /* bluplay - a minimalistic terminal music player for BluOS streamers.
  *
- * Browses the player's local music library (folders/albums), manages the play queue and
- * controls playback over the BluOS HTTP API (port 11000). Plain C + POSIX libc: HTTP/1.1 over
- * sockets, a minimal XML scanner, termios + ANSI/VT100 escape sequences for the UI.
+ * Browses the player's local music library (folders/albums) and the streaming services the
+ * player is signed in to, manages the play queue and controls playback over the BluOS HTTP API
+ * (port 11000). Plain C + POSIX libc:
+ * HTTP/1.1 over sockets, a minimal XML scanner, termios + ANSI/VT100 escape sequences for the UI.
  *
  * Build:  make            (or: cc -O2 -o bluplay bluplay.c -lm)
  * Config: ~/.config/bluplay/config, BLUPLAY_* environment variables, command-line flags.
@@ -263,23 +264,73 @@ static int tcp_start_to(const struct sockaddr_in *sa, int *inprog) {
     return fd;
 }
 static int tcp_start(int *inprog) { return tcp_start_to(&SA, inprog); }
-static int wait_fd(int fd, short ev, double deadline) {   /* 1 ready, 0 timeout, -1 error/signal */
+static int abort_ok, aborted;   /* while a search runs, Esc or Ctrl-C on the terminal cancels the request in flight */
+static int wait_fd(int fd, short ev, double deadline) {   /* 1 ready, 0 timeout, -1 error/signal/cancelled */
     for (;;) {
         double rem = deadline - mono();
         if (rem <= 0) return 0;
-        struct pollfd p = { fd, ev, 0 };
-        int r = xpoll(&p, 1, (int)(rem * 1000) + 1);
-        if (r > 0) return 1;
+        struct pollfd p[2] = { { fd, ev, 0 }, { 0, POLLIN, 0 } };
+        int r = xpoll(p, abort_ok ? 2 : 1, (int)(rem * 1000) + 1);
+        if (r > 0) {
+            if (abort_ok && (p[1].revents & (POLLIN | POLLHUP))) {
+                char kb[16]; ssize_t n = read(0, kb, sizeof kb);
+                if (n <= 0) abort_ok = 0;
+                else if ((n == 1 && kb[0] == 27) || kb[0] == 3) { aborted = 1; return -1; }   /* other keys typed meanwhile are dropped */
+                if (!p[0].revents) continue;
+            }
+            return 1;
+        }
         if (r == 0) return 0;
         if (errno == EINTR) { if (got_sig) return -1; continue; }
         return -1;
     }
 }
+static char *qparam(const char *url, const char *key);
+static const char *ui_svc_now(void);
+static void b64(Buf *b, const unsigned char *s, size_t n) {
+    static const char T[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    for (size_t i = 0; i < n; i += 3) {
+        unsigned v = (unsigned)s[i] << 16 | (i + 1 < n ? (unsigned)s[i + 1] << 8 : 0) | (i + 2 < n ? s[i + 2] : 0u);
+        bputc(b, T[v >> 18]); bputc(b, T[(v >> 12) & 63]); bputc(b, i + 1 < n ? T[(v >> 6) & 63] : '='); bputc(b, i + 2 < n ? T[v & 63] : '=');
+    }
+}
+static const char *ui_tz(void) {   /* the IANA zone (TZ, /etc/localtime, /etc/timezone), or "" when unknown */
+    static char tz[64]; static int done;
+    if (done) return tz;
+    done = 1;
+    char buf[256]; const char *e = getenv("TZ");
+    if (e && *e == ':') e++;
+    if (!(e && *e)) {
+        ssize_t n = readlink("/etc/localtime", buf, sizeof buf - 1); e = NULL;
+        if (n > 0) { buf[n] = 0; e = strstr(buf, "zoneinfo/"); if (e) e += 9; }
+        if (!e) { FILE *f = fopen("/etc/timezone", "r"); if (f) { if (fgets(buf, sizeof buf, f)) { buf[strcspn(buf, "\r\n")] = 0; e = buf; } fclose(f); } }
+    }
+    size_t n = 0;
+    for (; e && e[n] && n < sizeof tz - 1; n++) { if (!isal((unsigned char)e[n]) && !strchr("_/+-", e[n])) { n = 0; break; } tz[n] = e[n]; }
+    tz[e ? n : 0] = 0;
+    if (!strchr(tz, '/') && strcmp(tz, "UTC")) tz[0] = 0;
+    return tz;
+}
+/* The official app's /ui headers. Without them the player answers /ui/browseMenuGroup with a flat list of section links; with them
+   it returns the full home (Library, titled shelves). x-sovi-ui-context is a UI hint ({"v":1,"Ss":service}), not a credential.
+   A /ui/ URL with no service/forService/CsearchService (nextLink, the empty /ui/Search) inherits the current level's service. */
+static void ui_headers(Buf *rq, const char *path) {
+    bputs(rq, "x-sovi-ui-schema-version: 7\r\nx-sovi-schema-version: 35\r\n");
+    const char *tz = ui_tz(); if (*tz) bprintf(rq, "x-sovi-tz: %s\r\n", tz);
+    char *sv = qparam(path, "service"); if (!sv) sv = qparam(path, "forService"); if (!sv) sv = qparam(path, "CsearchService");
+    if (!sv || !*sv) { free(sv); const char *fb = ui_svc_now(); sv = (fb && *fb) ? xstrdup(fb) : NULL; }
+    int ok = sv && *sv && strlen(sv) < 80;
+    for (const char *c = sv; ok && *c; c++) if ((unsigned char)*c < 32 || *c == '"' || *c == '\\' || *c == 127) ok = 0;
+    if (ok) { char js[160]; int n = snprintf(js, sizeof js, "{\"v\":1,\"Ss\":\"%s\"}", sv); bputs(rq, "x-sovi-ui-context: "); b64(rq, (const unsigned char *)js, (size_t)n); bputs(rq, "\r\n"); }
+    free(sv);
+}
 static void build_req(Buf *rq, const char *path) {
-    bprintf(rq, "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: bluplay/%s\r\nAccept: */*\r\nConnection: close\r\n\r\n", path, HOST, BLUPLAY_VERSION);
+    bprintf(rq, "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: bluplay/%s\r\nAccept: */*\r\n", path, HOST, BLUPLAY_VERSION);
+    if (!strncmp(path, "/ui/", 4)) ui_headers(rq, path);
+    bputs(rq, "Connection: close\r\n\r\n");
 }
 static int HSTATUS;
-static char HLOC[600];   /* Location: of the last response ("" if none) */
+static char HLOC[4096];   /* Location: of the last response ("" if none) */
 static void wipe(void *p, size_t n) { volatile unsigned char *v = p; while (n--) *v++ = 0; }   /* request buffers that held a password */
 #define MAX_RESP (64u << 20)      /* cap on player responses (memory) */
 #define MAX_POLL_RESP (4u << 20)
@@ -356,7 +407,7 @@ static int http_do(const struct sockaddr_in *sa, const char *hosthdr, const char
     Buf raw = {0}; int res = 0, eof = 0; char tmp[8192];
     while (!eof) {
         int w = wait_fd(fd, POLLIN, dl);
-        if (w <= 0) { close(fd); bfree(&raw); return fail(w == 0 ? "timeout" : "interrupted"); }
+        if (w <= 0) { close(fd); bfree(&raw); return fail(w == 0 ? "timeout" : aborted ? "cancelled" : "interrupted"); }
         ssize_t k = read(fd, tmp, sizeof tmp);
         if (k > 0) { bcat(&raw, tmp, (size_t)k); if (raw.n > MAX_RESP) { close(fd); bfree(&raw); return fail("response from player too large"); } }
         else if (k == 0) eof = 1;
@@ -792,6 +843,7 @@ typedef struct {
     int vol, secs, tot, song, indexing, shuffle, repeat;   /* repeat: BluOS 0 = queue, 1 = track, 2 = off; -1 unknown */
     int mute, sleep;   /* mute: <mute>1</mute>; sleep: minutes left on the sleep timer, 0 = off (<sleep></sleep>) */
     char mutedb[32];
+    char love[800];   /* URL from <action name="love">, or "" when /Status offers none */
 } Status;
 static Status S, LASTPOLL; static double st_rx, lastpoll_rx;
 static double mute_hold; static int mute_hold_v;   /* after m: trust the /Volume reply over /Status <mute> (which lags ~1-2 s) until mono() >= mute_hold */
@@ -801,9 +853,20 @@ static void parse_status(const char *xml, Status *st) {
     memset(st, 0, sizeof *st); st->ok = 1; st->song = -1;
     char title1[400] = "", name[400] = "", t2[400] = "", artist[400] = "", t3[400] = "", album[400] = "", vol[32] = "", secs[32] = "", tot[32] = "", song[32] = "", ind[32] = "";
     char sf[96] = "", quality[96] = "", shf[16] = "", rep[16] = "", mut[16] = "", slp[16] = "";
+    int love_seen = 0;
     Tag t; const char *p = xml; int depth = 0;
     while ((p = xml_next(p, &t))) {
         if (t.kind == 2) { depth--; continue; }
+        if ((t.kind == 1 || t.kind == 3) && tag_is(&t, "action")) {
+            char *nm = tag_attr(&t, "name");
+            if (nm && !strcmp(nm, "love")) {
+                love_seen = 1;
+                char *u = tag_attr(&t, "url");
+                if (u && *u && !st->love[0]) cpy(st->love, sizeof st->love, u);
+                free(u);
+            }
+            free(nm);
+        }
         if (depth == 0 && !st->etag[0]) { char *e = tag_attr(&t, "etag"); if (e) sets(st->etag, sizeof st->etag, e); }
         if (depth == 1 && t.kind == 1) {
 #define F(nm, dst) if (tag_is(&t, nm)) sets(dst, sizeof dst, xml_text(p)); else
@@ -815,6 +878,7 @@ static void parse_status(const char *xml, Status *st) {
         }
         if (t.kind == 1) depth++;
     }
+    if (love_seen && !st->love[0] && !strncmp(st->fn, "YTM:", 4)) xsnprintf(st->love, sizeof st->love, "/Action?service=YTM&love=%s", st->fn + 4);
     cpy(st->title, sizeof st->title, title1[0] ? title1 : name);
     cpy(st->artist, sizeof st->artist, t2[0] ? t2 : artist);
     cpy(st->album, sizeof st->album, t3[0] ? t3 : album);
@@ -843,6 +907,14 @@ static const char *Z(const char *s) { return s ? s : ""; }
 static void item_free(Item *it) { free(it->type); free(it->text); free(it->text2); free(it->bkey); free(it->ckey); free(it->purl); free(it->aurl); free(it->raw); free(it->sk); free(it->lo); memset(it, 0, sizeof *it); }
 static unsigned items_gen;   /* bumped whenever any item list changes (the filter view cache checks it) */
 static void items_free(Items *a) { items_gen++; for (int i = 0; i < a->n; i++) item_free(&a->v[i]); free(a->v); a->v = NULL; a->n = a->cap = 0; }
+static void items_splice(Items *a, int at, Items *src) {   /* replace a->v[at] by all items of src (moved) */
+    items_gen++;
+    int n = src->n; item_free(&a->v[at]);
+    if (a->n - 1 + n > a->cap) { a->cap = a->n + n + 64; a->v = xrealloc(a->v, (size_t)a->cap * sizeof(Item)); }
+    memmove(a->v + at + n, a->v + at + 1, (size_t)(a->n - at - 1) * sizeof(Item));
+    if (n) memcpy(a->v + at, src->v, (size_t)n * sizeof(Item));
+    a->n += n - 1; free(src->v); src->v = NULL; src->n = src->cap = 0;
+}
 static void items_push(Items *a, Item *it) { items_gen++; if (a->n == a->cap) { a->cap = a->cap ? a->cap * 2 : 64; a->v = xrealloc(a->v, a->cap * sizeof(Item)); } a->v[a->n++] = *it; }
 static void item_from_tag(Item *it, const Tag *t) {
     memset(it, 0, sizeof *it);
@@ -1096,6 +1168,7 @@ static int add(const Item *it, int now, int depth) {   /* number of successful A
         items_free(&subs); return n;
     }
     if (it->purl && *it->purl) {
+        if (!strncmp(it->purl, "/Play", 5) || !strncmp(it->purl, "/Load", 5)) { int r = act(it->purl); return r < 0 ? -1 : 1; }   /* radio /Play?url= and playlist /Load: sent as given, no where/clear */
         Buf u = {0};
         if (now) { bputs(&u, it->purl); if (!strstr(it->purl, "clear=")) bputs(&u, "&clear=0"); if (!strstr(it->purl, "where=")) bputs(&u, "&where=next"); }
         else {
@@ -1283,13 +1356,19 @@ static int read_key(int tmo) {
 }
 
 /* ---------------------------------------------------------------- UI state */
-typedef struct { char title[160]; char key[600]; Items own; Items *items; int sel; char flt[256]; int flat, reload; char q[256], sk[600]; } Level;   /* q = search text (search result levels), sk = the level's searchKey */
+typedef struct { char title[160]; char key[600]; Items own; Items *items; int sel; char flt[256]; int flat, reload; char q[256], sk[600]; char *ytm; int ysearch; char svc[40]; } Level;   /* q = search text; sk = searchKey; ytm = UI <screen> path (malloc); ysearch = service search; svc = service id */
 static Level stack[32]; static int nstack;
+static const char *ui_svc_now(void) {
+    for (int i = nstack - 1; i >= 0; i--) if (stack[i].svc[0]) return stack[i].svc;
+    return "";
+}
+
 static int focus, qsel;
 static Queue Q; static char qpid[32]; static int qpid_valid;
 static char msg[400]; static double msgt;
 static double qretry;
 static const char *foot_override; static int foot_attr;
+static int qr_show;   /* login screen: draw the cached sign-in QR under the URL when it fits */
 static int noui;
 
 static void say(const char *fmt, ...) { va_list ap; va_start(ap, fmt); vsnprintf(msg, sizeof msg, fmt, ap); va_end(ap); msgt = wall(); }
@@ -1362,7 +1441,17 @@ static void rput(int y, const char *text, int w, int attr, int right) {
 static const char *HELP = "Tab switch  Enter open/play  h up  a add  A play now  g+letter jump  / filter  f search  I reindex  ? help  q quit";
 static const char *HELP_LINES[] = {
     "bluplay " BLUPLAY_VERSION " - help (press any key to close)", "",
-    "Start: flat album list (all albums A-Z in one list). h/Backspace = up to the library root (Artists, Songs ...).", "",
+    "Start: flat album list (all albums A-Z in one list). h/Backspace = up to the library root (Artists, Songs ...).",
+    "Streaming      Qobuz, TuneIn, Radio Paradise, YouTube Music, ... on the library root when signed in or enabled.",
+    "              Enter opens a service, plays a track or station, a adds, A plays now, f searches that service.",
+    "              If YouTube Music is not signed in, 'Sign in to YouTube Music' shows a URL (Esc cancels).",
+    "              A service whose account the player does not report is marked 'not verified': Enter offers s = sign in (QR + URL)",
+    "              or b = browse anyway. Spotify plays only from the Spotify app. C shows a QR + URL for the player's Music",
+    "              Services page (add or sign in to a service; closes by itself when the player's services change).",
+    "              A service home is shown as the player's own sections: a title, its first items, 'View All (N)'. Round covers are",
+    "              marked 'artist', 'More...' loads the next page. f searches (Enter starts it, Esc cancels one in flight).",
+    "F             love the playing YouTube Music track, when the player offers a love action",
+    "",
     "Tab           switch focus between library and queue",
     "j/k, arrows   down/up (PgDn/PgUp 15 rows, Home/End first/last)",
     "In the queue: Enter play, d/Del remove (immediately), D clear the whole queue (y/n)",
@@ -1443,6 +1532,311 @@ static void term_size(void) {
     if (ioctl(1, TIOCGWINSZ, &ws) == 0 && ws.ws_row > 0 && ws.ws_col > 0) { H = ws.ws_row; W = ws.ws_col; }
     if (H > MAXH) H = MAXH;
 }
+
+/* QR Code, ISO/IEC 18004: byte mode, EC level L, versions 1..10 (271 bytes).
+   Reed-Solomon, interleave, format/version, alignment and all 8 masks. The mask
+   is the lowest penalty; ties keep the lowest index. Penalty is scored before
+   format and version bits exist (those modules stay light), and N3/N4 follow
+   segno, as does one 0x00 pad byte after the terminator when it fits. Both
+   still scan; the matrix then matches segno for the same text. */
+#define QR_MAX 57
+static uint8_t qr_mod[QR_MAX * QR_MAX];
+static int qr_n;
+static char qr_key[400];
+static const uint8_t qr_ec[11] = {0, 7, 10, 15, 20, 26, 18, 20, 24, 30, 18};
+static const uint8_t qr_nb[11] = {0, 1, 1, 1, 1, 1, 2, 2, 2, 2, 4};
+
+static int qr_mul(unsigned x, unsigned y) {   /* GF(256), poly 0x11D */
+    unsigned z = 0;
+    for (int i = 7; i >= 0; i--) {
+        z = ((z << 1) ^ ((z >> 7) * 0x11Du)) & 255u;
+        z ^= ((y >> i) & 1u) * x;
+    }
+    return (int)z;
+}
+static int qr_raw(int ver) {
+    int r = (16 * ver + 128) * ver + 64;
+    if (ver >= 2) {
+        int a = ver / 7 + 2;
+        r -= (25 * a - 10) * a - 55;
+        if (ver >= 7) r -= 36;
+    }
+    return r;
+}
+static int qr_pick(int nbyte) {
+    for (int ver = 1; ver <= 10; ver++) {
+        int dc = qr_raw(ver) / 8 - qr_ec[ver] * qr_nb[ver];
+        int need = 4 + (ver < 10 ? 8 : 16) + nbyte * 8;
+        if (need <= dc * 8) return ver;
+    }
+    return 0;
+}
+static unsigned qr_bch(unsigned data, int nb, unsigned poly) {
+    unsigned rem = data;
+    for (int i = 0; i < nb; i++) rem = (rem << 1) ^ ((rem >> (nb - 1)) * poly);
+    return (data << nb) | rem;
+}
+static void qr_divisor(int ec, uint8_t *d) {
+    memset(d, 0, (size_t)ec); d[ec - 1] = 1;
+    int root = 1;
+    for (int i = 0; i < ec; i++) {
+        for (int j = 0; j < ec; j++) {
+            d[j] = (uint8_t)qr_mul(d[j], (unsigned)root);
+            if (j + 1 < ec) d[j] ^= d[j + 1];
+        }
+        root = qr_mul((unsigned)root, 2);
+    }
+}
+static void qr_rs(const uint8_t *data, int nd, const uint8_t *div, int ec, uint8_t *out) {
+    memset(out, 0, (size_t)ec);
+    for (int i = 0; i < nd; i++) {
+        int f = data[i] ^ out[0];
+        memmove(out, out + 1, (size_t)(ec - 1)); out[ec - 1] = 0;
+        for (int j = 0; j < ec; j++) out[j] ^= (uint8_t)qr_mul(div[j], (unsigned)f);
+    }
+}
+static void qr_put(uint8_t *bits, int *nb, int val, int nbit) {
+    for (int i = nbit - 1; i >= 0; i--) bits[(*nb)++] = (uint8_t)((val >> i) & 1);
+}
+static void qr_set(uint8_t *fun, int side, int x, int y, int dark) {
+    if ((unsigned)x >= (unsigned)side || (unsigned)y >= (unsigned)side) return;
+    qr_mod[y * side + x] = (uint8_t)(dark ? 1 : 0);
+    fun[y * side + x] = 1;
+}
+static int qr_hit(int msk, int x, int y) {
+    int p = x * y;
+    switch (msk) {
+    case 0: return ((x + y) & 1) == 0;
+    case 1: return (y & 1) == 0;
+    case 2: return x % 3 == 0;
+    case 3: return (x + y) % 3 == 0;
+    case 4: return ((x / 3 + y / 2) & 1) == 0;
+    case 5: return p % 2 + p % 3 == 0;
+    case 6: return ((p % 2 + p % 3) & 1) == 0;
+    default: return (((x + y) & 1) + p % 3) % 2 == 0;
+    }
+}
+static int qr_n3(const uint8_t *seq, int n) {   /* 1011101 with 4 light modules before or after */
+    static const uint8_t pat[7] = {1, 0, 1, 1, 1, 0, 1};
+    int count = 0, idx = 0;
+    while (idx <= n - 7) {
+        int found = -1;
+        for (int i = idx; i <= n - 7; i++) {
+            int k = 0; for (; k < 7; k++) if (seq[i + k] != pat[k]) break;
+            if (k == 7) { found = i; break; }
+        }
+        if (found < 0) break;
+        int off = found + 7, light = found == 0 || found == n - 7, any = 0;
+        if (!light) {
+            int b0 = found - 4 > 0 ? found - 4 : 0;
+            for (int i = b0; i < found; i++) any |= seq[i];
+            if (!any) light = 1;
+        }
+        if (!light) {
+            any = 0; int e = off + 4 < n ? off + 4 : n;
+            for (int i = off; i < e; i++) any |= seq[i];
+            if (!any) light = 1;
+        }
+        if (light) count += 40; else off = found + 4;
+        idx = off;
+    }
+    return count;
+}
+static int qr_penalty(int side) {
+    int p = 0, dark = 0;
+    uint8_t seq[QR_MAX];
+    for (int y = 0; y < side; y++) {
+        int run = 0, prev = -1;
+        for (int x = 0; x < side; x++) {
+            int bit = qr_mod[y * side + x];
+            dark += bit; seq[x] = (uint8_t)bit;
+            if (bit == prev) run++;
+            else { if (run >= 5) p += run - 2; run = 1; prev = bit; }
+        }
+        if (run >= 5) p += run - 2;
+        p += qr_n3(seq, side);
+    }
+    for (int x = 0; x < side; x++) {
+        int run = 0, prev = -1;
+        for (int y = 0; y < side; y++) {
+            int bit = qr_mod[y * side + x];
+            seq[y] = (uint8_t)bit;
+            if (bit == prev) run++;
+            else { if (run >= 5) p += run - 2; run = 1; prev = bit; }
+        }
+        if (run >= 5) p += run - 2;
+        p += qr_n3(seq, side);
+    }
+    for (int y = 0; y < side - 1; y++) for (int x = 0; x < side - 1; x++) {
+        int v = qr_mod[y * side + x];
+        if (v == qr_mod[y * side + x + 1] && v == qr_mod[(y + 1) * side + x] && v == qr_mod[(y + 1) * side + x + 1]) p += 3;
+    }
+    {   /* floor(|dark*100/area - 50| / 5) * 10; exact for these sizes */
+        long area = (long)side * side, ad = (long)dark * 100 - 50 * area;
+        if (ad < 0) ad = -ad;
+        p += 10 * (int)(ad / (area * 5));
+    }
+    return p;
+}
+static void qr_format(uint8_t *fun, int side, int msk, int ink) {
+    unsigned bits = ink ? qr_bch((1u << 3) | (unsigned)msk, 10, 0x537u) ^ 0x5412u : 0;
+    for (int i = 0; i < 15; i++) {
+        int dark = ink ? (int)((bits >> i) & 1u) : 0;
+        if (i < 6) qr_set(fun, side, 8, i, dark);
+        else if (i < 8) qr_set(fun, side, 8, i + 1, dark);
+        else if (i == 8) qr_set(fun, side, 7, 8, dark);
+        else qr_set(fun, side, 14 - i, 8, dark);
+        if (i < 8) qr_set(fun, side, side - 1 - i, 8, dark);
+        else qr_set(fun, side, 8, side - 15 + i, dark);
+    }
+    qr_set(fun, side, 8, side - 8, ink ? 1 : 0);
+}
+static void qr_version(uint8_t *fun, int side, int ver, int ink) {
+    if (ver < 7) return;
+    unsigned bits = ink ? qr_bch((unsigned)ver, 12, 0x1F25u) : 0;
+    for (int i = 0; i < 18; i++) {
+        int a = side - 11 + i % 3, b = i / 3, bit = ink ? (int)((bits >> i) & 1u) : 0;
+        qr_set(fun, side, a, b, bit);
+        qr_set(fun, side, b, a, bit);
+    }
+}
+static int qr_build(const uint8_t *src, int nbyte) {
+    int ver = qr_pick(nbyte);
+    if (!ver) return 0;
+    int side = 17 + 4 * ver, dc = qr_raw(ver) / 8 - qr_ec[ver] * qr_nb[ver];
+    static uint8_t fun[QR_MAX * QR_MAX], bits[2400], data[280], cw[360], div[32], ecc[32], blk[4][200];
+    memset(qr_mod, 0, sizeof qr_mod); memset(fun, 0, sizeof fun);
+    for (int i = 0; i < side; i++) { qr_set(fun, side, 6, i, i % 2 == 0); qr_set(fun, side, i, 6, i % 2 == 0); }
+    for (int f = 0; f < 3; f++) {
+        int cx = f == 1 ? side - 4 : 3, cy = f == 2 ? side - 4 : 3;
+        for (int dy = -4; dy <= 4; dy++) for (int dx = -4; dx <= 4; dx++) {
+            int d = abs(dx) > abs(dy) ? abs(dx) : abs(dy);
+            qr_set(fun, side, cx + dx, cy + dy, d != 2 && d != 4);
+        }
+    }
+    if (ver > 1) {
+        int na = ver / 7 + 2, step = (ver * 8 + na * 3 + 5) / (na * 4 - 4) * 2, pos[8];
+        pos[0] = 6;
+        for (int i = 0; i < na - 1; i++) pos[i + 1] = side - 7 - (na - 2 - i) * step;
+        for (int i = 0; i < na; i++) for (int j = 0; j < na; j++) {
+            if ((i == 0 && j == 0) || (i == 0 && j == na - 1) || (i == na - 1 && j == 0)) continue;
+            for (int dy = -2; dy <= 2; dy++) for (int dx = -2; dx <= 2; dx++) {
+                int d = abs(dx) > abs(dy) ? abs(dx) : abs(dy);
+                qr_set(fun, side, pos[i] + dx, pos[j] + dy, d != 1);
+            }
+        }
+    }
+    qr_format(fun, side, 0, 0);
+    qr_version(fun, side, ver, 0);
+    int nb = 0;
+    qr_put(bits, &nb, 0x4, 4);
+    qr_put(bits, &nb, nbyte, ver < 10 ? 8 : 16);
+    for (int i = 0; i < nbyte; i++) qr_put(bits, &nb, src[i], 8);
+    { int term = 4; if (term > dc * 8 - nb) term = dc * 8 - nb; qr_put(bits, &nb, 0, term); }
+    while (nb % 8) bits[nb++] = 0;
+    if (nb + 8 <= dc * 8) qr_put(bits, &nb, 0, 8);   /* segno inserts this 0x00 once the stream is aligned */
+    for (int pad = 0xEC; nb < dc * 8; pad ^= 0xEC ^ 0x11) qr_put(bits, &nb, pad, 8);
+    for (int i = 0; i < dc; i++) {
+        int x = 0; for (int b = 0; b < 8; b++) x = (x << 1) | bits[i * 8 + b];
+        data[i] = (uint8_t)x;
+    }
+    int ec = qr_ec[ver], nblk = qr_nb[ver], rw = qr_raw(ver) / 8;
+    int nshort = nblk - rw % nblk, shortlen = rw / nblk, dshort = shortlen - ec, at = 0;
+    qr_divisor(ec, div);
+    for (int b = 0; b < nblk; b++) {
+        int dl = dshort + (b < nshort ? 0 : 1);
+        qr_rs(data + at, dl, div, ec, ecc);
+        memcpy(blk[b], data + at, (size_t)dl);
+        if (b < nshort) blk[b][dl++] = 0;
+        memcpy(blk[b] + dl, ecc, (size_t)ec);
+        at += dshort + (b < nshort ? 0 : 1);
+    }
+    int ncw = 0, span = dshort + 1 + ec;
+    for (int i = 0; i < span; i++) for (int b = 0; b < nblk; b++)
+        if (i != dshort || b >= nshort) cw[ncw++] = blk[b][i];
+    int bit = 0;
+    for (int r0 = side - 1; r0 > 0; r0 -= 2) {
+        int right = r0 > 6 ? r0 : r0 - 1, up = ((right + 1) & 2) == 0;
+        for (int vert = 0; vert < side; vert++) for (int j = 0; j < 2; j++) {
+            int x = right - j, y = up ? side - 1 - vert : vert, ix = y * side + x;
+            if (!fun[ix] && bit < ncw * 8) {
+                qr_mod[ix] = (uint8_t)((cw[bit >> 3] >> (7 - (bit & 7))) & 1);
+                bit++;
+            }
+        }
+    }
+    int best = 0, bestp = 1000000000;
+    for (int msk = 0; msk < 8; msk++) {
+        for (int y = 0; y < side; y++) for (int x = 0; x < side; x++)
+            if (!fun[y * side + x] && qr_hit(msk, x, y)) qr_mod[y * side + x] ^= 1;
+        int p = qr_penalty(side);
+        if (p < bestp) { best = msk; bestp = p; }
+        for (int y = 0; y < side; y++) for (int x = 0; x < side; x++)
+            if (!fun[y * side + x] && qr_hit(msk, x, y)) qr_mod[y * side + x] ^= 1;
+    }
+    for (int y = 0; y < side; y++) for (int x = 0; x < side; x++)
+        if (!fun[y * side + x] && qr_hit(best, x, y)) qr_mod[y * side + x] ^= 1;
+    qr_format(fun, side, best, 1);
+    qr_version(fun, side, ver, 1);
+    qr_n = side;
+    return 1;
+}
+static int qr_prepare(const char *text) {
+    if (qr_n && !strcmp(qr_key, text)) return 1;
+    qr_n = 0; qr_key[0] = 0;
+    int len = (int)strlen(text);
+    if (len > 271 || !qr_build((const uint8_t *)text, len)) return 0;
+    cpy(qr_key, sizeof qr_key, text);
+    return 1;
+}
+static int qr_at(int x, int y) {
+    int mx = x - 4, my = y - 4;
+    if ((unsigned)mx >= (unsigned)qr_n || (unsigned)my >= (unsigned)qr_n) return 0;
+    return qr_mod[my * qr_n + mx];
+}
+/* Spaces with a background colour only: Terminal paints the cell background
+   across the full line height, so leading does not cut a hairline through the
+   code. Two columns per module make a square (cells are about twice as tall
+   as they are wide). 40 = black, 107 = bright white. */
+static void qr_print(void) {
+    int side = qr_n + 8;
+    for (int y = 0; y < side; y++) {
+        int prev = -1;
+        for (int x = 0; x < side; x++) {
+            int ink = qr_at(x, y);
+            if (ink != prev) { fputs(ink ? "\033[40m" : "\033[107m", stdout); prev = ink; }
+            fputs("  ", stdout);
+        }
+        fputs("\033[0m\n", stdout);
+    }
+    fflush(stdout);
+}
+static int qr_cli(const char *text) {
+    if (!qr_prepare(text)) { fprintf(stderr, "bluplay: QR text is too long (max 271 bytes)\n"); return 1; }
+    qr_print(); return 0;
+}
+/* 1 when the QR (plus its URL line and 4-module quiet zone) fits. Last line is W-1 cells, so width must be < W. */
+static int qr_overlay(void) {
+    if (!qr_show || qr_n <= 0 || !foot_override) return 0;
+    int side = qr_n + 8, cw = side * 2;
+    if (cw > W - 1 || side + 1 > H) return 0;
+    int y0 = H - (side + 1);
+    for (int i = 0; i < side + 1; i++) breset(&rows[y0 + i]);
+    rput(y0, foot_override, W, A_REV, 1);
+    for (int my = 0; my < side; my++) {
+        int y = y0 + 1 + my, w = y == H - 1 ? W - 1 : W, prev = -1;
+        Buf *r = &rows[y];
+        for (int x = 0; x < side; x++) {
+            int ink = qr_at(x, my);
+            if (ink != prev) { bputs(r, ink ? "\033[40m" : "\033[107m"); prev = ink; }
+            bputs(r, "  ");
+        }
+        bputs(r, "\033[0m");
+        if (w > cw) rput(y, "", w - cw, 0, 0);
+    }
+    return 1;
+}
+
 static void draw(void) {
     if (noui) return;
     term_size();
@@ -1493,6 +1887,7 @@ static void draw(void) {
         if (i < nview) {
             Item *it = vi(i);
             int a = (i == L->sel && focus == 0) ? A_REV : (i == L->sel ? A_BOLD : 0);
+            if (!strcmp(Z(it->type), "hdr") && !(a & A_REV)) a |= A_DIM;
             Buf b = {0};
             if (is_dir(it) && strcmp(Z(it->type), "album")) bputs(&b, "/ ");
             bputs(&b, it->text ? it->text : "?");
@@ -1512,14 +1907,16 @@ static void draw(void) {
         } else rput(y, "", rw, 0, 0);
     }
     const char *left = (wall() - msgt < 5) ? msg : foot_sel();
-    if (foot_override) rput(H - 1, foot_override, W - 1, foot_attr, 1);
-    else if (idx_active) {
-        char ms[16]; mmss(ms, sizeof ms, wall() - IDX.t0);
-        char prog[80]; snprintf(prog, sizeof prog, "Indexing: %d  %c  %s", IDX.n, "|/-\\"[(int)(wall() * 4) % 4], ms);
-        int pw = (int)strlen(prog);
-        if (pw + 12 < W) { rput(H - 1, left, W - pw - 2, A_DIM, 0); rput(H - 1, " ", 1, 0, 0); rput(H - 1, prog, pw, A_BOLD, 0); }
-        else rput(H - 1, prog, W - 1, A_BOLD, 0);
-    } else rput(H - 1, left, W - 1, A_DIM, 0);
+    if (!qr_overlay()) {   /* else the URL line and the QR replace the bottom of the screen */
+        if (foot_override) rput(H - 1, foot_override, W - 1, foot_attr, 1);
+        else if (idx_active) {
+            char ms[16]; mmss(ms, sizeof ms, wall() - IDX.t0);
+            char prog[80]; snprintf(prog, sizeof prog, "Indexing: %d  %c  %s", IDX.n, "|/-\\"[(int)((unsigned long long)(wall() * 4) % 4)], ms);
+            int pw = (int)strlen(prog);
+            if (pw + 12 < W) { rput(H - 1, left, W - pw - 2, A_DIM, 0); rput(H - 1, " ", 1, 0, 0); rput(H - 1, prog, pw, A_BOLD, 0); }
+            else rput(H - 1, prog, W - 1, A_BOLD, 0);
+        } else rput(H - 1, left, W - 1, A_DIM, 0);
+    }
     flush_frame();
 }
 #define NHELP ((int)(sizeof HELP_LINES / sizeof HELP_LINES[0]) - 1)   /* without the NULL sentinel; the terminal may be taller than the text */
@@ -1611,9 +2008,738 @@ static void jump(Level *L) {
     bfree(&c);
 }
 
+/* ---- Streaming services (UI <screen> schema, any service). Screens are fetched on demand. Every /ui/ request carries the
+ * official app's x-sovi-* headers (see ui_headers): without them the player answers a flat list of section links. A <row> or
+ * a titled <list> is a section (header, items, View All); a shelf of covers shows SHELF_N of them. <nextLink> is "More...". 
+ * The library root lists every CloudService and RadioService from /Services. Home is
+ * /ui/browseMenuGroup?service=<id>. Search follows the service's <search><browseRequest url>;
+ * if that URL is missing, YouTube Music uses /RadioBrowse?c=topresults and others /Search.
+ * Search is /ui/Search?forService=<id>&q= (see ui_search); the catalog search above is only its fallback. The only poll is the YouTube Music sign-in wait. */
+static void ytm_set(char **d, char *s) { if (!s) return; free(*d); *d = s; }
+/* context-browse URIs (/Albums, /Playlists) are not <screen>s; open them via /ui/browseContext. */
+static char *ytm_context_url(const char *service, const char *title, const char *type, const char *uri) {
+    const char *svc = (service && *service) ? service : "YTM";
+    const char *typ = (type && *type) ? type : "";
+    const char *tit = title ? title : "";
+    if (!*typ) typ = (uri && strstr(uri, "/Playlists")) ? "Playlist" : "Album";
+    Buf u = {0};
+    bputs(&u, "/ui/browseContext?service="); urlq(&u, svc, NULL, 1);
+    bputs(&u, "&title="); urlq(&u, tit, NULL, 1);
+    bputs(&u, "&type="); urlq(&u, typ, NULL, 1);
+    bputs(&u, "&url="); urlq(&u, uri ? uri : "", NULL, 1);
+    return u.p;
+}
+static int ytm_is_browse(const char *ty) { return ty && (!strcmp(ty, "browse") || !strcmp(ty, "context-browse")); }
+static char *ytm_join(const char *a, const char *b) {
+    int ha = a && *a, hb = b && *b;
+    if (ha && hb) { size_t n = strlen(a) + strlen(b) + 4; char *o = xrealloc(NULL, n); snprintf(o, n, "%s - %s", a, b); return o; }
+    if (ha) return xstrdup(a);
+    if (hb) return xstrdup(b);
+    return NULL;
+}
+static char *ytm_indent(const char *s) {
+    const char *t = s && *s ? s : "?"; size_t n = strlen(t) + 3; char *o = xrealloc(NULL, n);
+    memcpy(o, "  ", 2); memcpy(o + 2, t, strlen(t) + 1); return o;
+}
+static char *ytm_label(const char *track, const char *title) {
+    const char *ti = title && *title ? title : "?";
+    size_t n = strlen(ti) + 4 + (track && *track ? strlen(track) + 1 : 0);
+    char *o = xrealloc(NULL, n);
+    if (track && *track) snprintf(o, n, "  %s %s", track, ti); else snprintf(o, n, "  %s", ti);
+    return o;
+}
+static void ytm_cred_url(char *out, size_t cap) {   /* port 80, not 11000. Never a token. */
+    char host[128]; cpy(host, sizeof host, HOST);
+    char *c = strrchr(host, ':'); if (c) *c = 0;
+    xsnprintf(out, cap, "http://%s/credentials?service=YTM&noheader=1&schemaVersion=36", host);  /* playnum defaults to 1 on the player */
+}
+typedef struct { char *name, *display, *type, *prompt, *sbrowse, *param; int has_search; } Svc;
+static Svc *SV; static int NSV; static char *SVC_MANAGE;   /* SVC_MANAGE = url on <services>: /redirectToCp?href=<Music Services page> */
+static void svc_clear(void) {
+    for (int i = 0; i < NSV; i++) { free(SV[i].name); free(SV[i].display); free(SV[i].type); free(SV[i].prompt); free(SV[i].sbrowse); free(SV[i].param); }
+    free(SV); SV = NULL; NSV = 0; free(SVC_MANAGE); SVC_MANAGE = NULL;
+}
+static Svc *svc_find(const char *name) {
+    if (!name || !*name) return NULL;
+    for (int i = 0; i < NSV; i++) if (SV[i].name && !strcmp(SV[i].name, name)) return &SV[i];
+    return NULL;
+}
+static int svc_is_stream(const Svc *s) { return s && s->type && (!strcmp(s->type, "CloudService") || !strcmp(s->type, "RadioService")); }
+/* Parse /Services. Only a direct <browseRequest> under <search> counts as the search URL. */
+static int svc_load(void) {
+    svc_clear();
+    Buf b = {0};
+    if (get("/Services?schemaVersion=35", 4, &b) < 0) { bfree(&b); return -1; }
+    int depth = 0, ovf = 0, svc_d = -1, search_d = -1, in = 0;
+    Svc cur; memset(&cur, 0, sizeof cur);
+    Tag tg; const char *xp = b.p ? b.p : "";
+    while ((xp = xml_next(xp, &tg))) {
+        if (tg.kind == 2) {
+            if (ovf) { ovf--; continue; }
+            if (depth) depth--;
+            if (search_d >= 0 && depth == search_d) search_d = -1;
+            if (in && svc_d >= 0 && depth == svc_d) {
+                if (cur.name && *cur.name) {
+                    if (!cur.display || !cur.display[0]) { free(cur.display); cur.display = xstrdup(cur.name); }
+                    if (!cur.param || !cur.param[0]) { free(cur.param); cur.param = xstrdup("expr"); }
+                    SV = xrealloc(SV, (NSV + 1) * sizeof *SV); SV[NSV++] = cur;
+                } else { free(cur.name); free(cur.display); free(cur.type); free(cur.prompt); free(cur.sbrowse); free(cur.param); }
+                memset(&cur, 0, sizeof cur); in = 0; svc_d = -1;
+            }
+            continue;
+        }
+        if (ovf || depth >= 32) { if (tg.kind == 1) ovf++; continue; }
+        if (depth == 0 && tag_is(&tg, "services")) { if (!SVC_MANAGE) SVC_MANAGE = tag_attr(&tg, "url"); }
+        else if (tag_is(&tg, "service") && depth == 1) {
+            if (in) { free(cur.name); free(cur.display); free(cur.type); free(cur.prompt); free(cur.sbrowse); free(cur.param); }
+            memset(&cur, 0, sizeof cur);
+            in = 1; svc_d = depth;
+            cur.name = tag_attr(&tg, "name"); cur.display = tag_attr(&tg, "displayname"); cur.type = tag_attr(&tg, "type");
+            if (tg.kind == 3) {
+                if (cur.name && *cur.name) {
+                    if (!cur.display || !cur.display[0]) { free(cur.display); cur.display = xstrdup(cur.name); }
+                    if (!cur.param || !cur.param[0]) { free(cur.param); cur.param = xstrdup("expr"); }
+                    SV = xrealloc(SV, (NSV + 1) * sizeof *SV); SV[NSV++] = cur;
+                } else { free(cur.name); free(cur.display); free(cur.type); free(cur.prompt); free(cur.sbrowse); free(cur.param); }
+                memset(&cur, 0, sizeof cur); in = 0; svc_d = -1;
+            }
+        } else if (in && tag_is(&tg, "search") && search_d < 0) {
+            cur.has_search = 1; cur.prompt = tag_attr(&tg, "prompt"); cur.param = tag_attr(&tg, "parameterName"); search_d = depth;
+            if (tg.kind == 3) search_d = -1;
+        } else if (in && search_d >= 0 && depth == search_d + 1 && tag_is(&tg, "browseRequest") && !cur.sbrowse) {
+            cur.sbrowse = tag_attr(&tg, "url");
+        }
+        if (tg.kind == 1) depth++;
+    }
+    if (in) { free(cur.name); free(cur.display); free(cur.type); free(cur.prompt); free(cur.sbrowse); free(cur.param); }
+    bfree(&b); return 0;
+}
+static int ytm_present(void) {   /* 1 signed in, 0 not, -1 error. Signed in <=> <service name="YTM">. */
+    if (svc_load() < 0) return -1;
+    return svc_find("YTM") ? 1 : 0;
+}
+static char *svc_search_path(const Svc *s, const char *expr) {
+    if (!s || !s->has_search) return NULL;
+    Buf u = {0};
+    const char *path = (s->sbrowse && s->sbrowse[0]) ? s->sbrowse : NULL;
+    if (!path) {
+        bputs(&u, !strcmp(s->name, "YTM") ? "/RadioBrowse?c=topresults" : "/Search");
+    } else {
+        bputs(&u, path);
+        if (!strcmp(s->name, "YTM") && (!strcmp(path, "/RadioBrowse") || (!strncmp(path, "/RadioBrowse?", 13) && !strstr(path, "c="))))
+            bputs(&u, strchr(path, '?') ? "&c=topresults" : "?c=topresults");
+    }
+    const char *param = (s->param && s->param[0]) ? s->param : "expr";
+    bputc(&u, strchr(u.p, '?') ? '&' : '?');
+    bputs(&u, "service="); urlq(&u, s->name, NULL, 1);
+    bputc(&u, '&'); bputs(&u, param); bputc(&u, '='); urlq(&u, expr ? expr : "", NULL, 1);
+    return u.p;
+}
+static void svc_from_path(char *dst, size_t cap, const char *path) {
+    char *s = path ? qparam(path, "service") : NULL;
+    if (s && *s) cpy(dst, cap, s);
+    free(s);
+}
+static int ytm_web_port(void) {
+    const char *e = getenv("BLUPLAY_WEB_PORT"); char *pe;
+    if (e && *e) { long v = strtol(e, &pe, 10); if (pe != e && !*pe && v > 0 && v <= 65535) return (int)v; }
+    return 80;
+}
+static int svc_is_spotify(const Svc *s) {   /* BluOS plays Spotify only through Spotify Connect: no browse catalog */
+    return s && ((s->name && !strcasecmp(s->name, "Spotify")) || (s->type && !strcasecmp(s->type, "Spotify")));
+}
+static char *svc_sig(void) {   /* the service ids in the player's order, to see that /Services changed */
+    Buf b = {0};
+    for (int i = 0; i < NSV; i++) { bputs(&b, SV[i].name); bputc(&b, '\n'); }
+    return b.p ? b.p : xstrdup("");
+}
+static void web_url(char *out, size_t cap, const char *path) {   /* the player's port-80 web UI (a phone opens it directly) */
+    char host[128]; cpy(host, sizeof host, HOST);
+    char *c = strrchr(host, ':'); if (c) *c = 0;
+    int p = ytm_web_port();
+    if (p == 80) xsnprintf(out, cap, "http://%s%s", host, path); else xsnprintf(out, cap, "http://%s:%d%s", host, p, path);
+}
+static void svc_cred_url(char *out, size_t cap, const char *svc) {   /* the player's own sign-in page for one service */
+    Buf q = {0}; char path[300];
+    urlq(&q, svc, NULL, 1);
+    xsnprintf(path, sizeof path, "/credentials?service=%s&noheader=1&schemaVersion=36&playnum=1", q.p ? q.p : "");
+    bfree(&q); web_url(out, cap, path);
+}
+/* The Music Services page. /Services publishes it as url=/redirectToCp?href=/services?...; use the href. Only a plain
+   /services path is accepted (never sovi://, a host or a control character); otherwise the default page. */
+static void svc_manage_url(char *out, size_t cap) {
+    char *h = NULL; const char *m = SVC_MANAGE;
+    if (m && *m) {
+        const char *q = strchr(m, '?'); size_t n = q ? (size_t)(q - m) : strlen(m);
+        if (n >= 12 && !strncmp(m + n - 12, "redirectToCp", 12)) h = qparam(m, "href"); else h = xstrdup(m);
+    }
+    int good = h && !strncasecmp(h, "/services", 9) && !strchr(h, ':');
+    for (const char *c = h; good && *c; c++) if ((unsigned char)*c <= ' ' || *c == 127) good = 0;
+    web_url(out, cap, good ? h : "/services?noheader=1&schemaVersion=36");
+    free(h);
+}
+/* one percent-decode; '+' stays '+'. 0 ok, -1 overflow or bad % sequence */
+static int urldec(const char *s, char *out, size_t cap) {
+    size_t n = 0;
+    while (*s) {
+        int c;
+        if (s[0] == '%' && (c = hexval((unsigned char)s[1])) >= 0) {
+            int d = hexval((unsigned char)s[2]); if (d < 0) return -1;
+            c = (c << 4) | d; s += 3;
+        } else { c = (unsigned char)*s++; }
+        if (n + 1 >= cap) return -1;
+        out[n++] = (char)c;
+    }
+    out[n] = 0; return 0;
+}
+/* Location: sovi://redirect?href=<urlencoded https URL>&external=1  -> decoded href */
+static int sovi_google(const char *loc, char *out, size_t cap) {
+    if (strncmp(loc, "sovi://redirect?", 16) != 0) return -1;
+    const char *h = strstr(loc, "href="); if (!h) return -1;
+    h += 5; size_t n = strcspn(h, "&");
+    char enc[4096]; if (n == 0 || n >= sizeof enc) return -1;
+    memcpy(enc, h, n); enc[n] = 0;
+    if (urldec(enc, out, cap) < 0) return -1;
+    if (strncmp(out, "https://", 8) && strncmp(out, "http://", 7)) return -1;
+    for (const char *p = out; *p; p++) if (*p == '\r' || *p == '\n') return -1;
+    return 0;
+}
+static char ytm_google[4096], ytm_page[160];
+static int ytm_lfd = -1;
+static int ytm_lan_ip(char *ip, size_t cap) {
+    int inp, fd = tcp_start(&inp);
+    if (fd < 0) return fail("socket/connect: %s", strerror(errno));
+    if (inp) {
+        int w = wait_fd(fd, POLLOUT, mono() + 4);
+        if (w <= 0) { close(fd); return fail(w == 0 ? "timeout (connect)" : "interrupted"); }
+        int e = 0; socklen_t l = sizeof e; getsockopt(fd, SOL_SOCKET, SO_ERROR, &e, &l);
+        if (e) { close(fd); return fail("connect: %s", strerror(e)); }
+    }
+    struct sockaddr_in a; socklen_t n = sizeof a;
+    int r = getsockname(fd, (struct sockaddr *)&a, &n); close(fd);
+    if (r < 0 || !inet_ntop(AF_INET, &a.sin_addr, ip, (socklen_t)cap)) return fail("cannot find a LAN address");
+    return 0;
+}
+static void ytm_login_stop(void) {
+    if (ytm_lfd >= 0) { close(ytm_lfd); ytm_lfd = -1; }
+    wipe(ytm_google, sizeof ytm_google); ytm_page[0] = 0;
+}
+/* POST login=Login to the player's port-80 credentials page (not a token exchange).
+   The 303 Location is sovi://redirect?href=<Google auth URL>. We never follow it. */
+static int ytm_start_oauth(void) {
+    int port = ytm_web_port();
+    struct sockaddr_in sa = SA; sa.sin_port = htons((unsigned short)port);
+    char ip[INET_ADDRSTRLEN], hh[64];
+    inet_ntop(AF_INET, &SA.sin_addr, ip, sizeof ip);
+    xsnprintf(hh, sizeof hh, "%s:%d", ip, port);
+    const char *form = "noheader=1&schemaVersion=36&user=&password=&captchaguess=&captchaid=&hasroomname=&playnum=1&service=YTM&login=Login";
+    Buf b = {0};
+    int r = http_do(&sa, hh, "/credentials", form, 8, &b); bfree(&b);
+    if (r < 0) return -1;
+    if ((HSTATUS != 303 && HSTATUS != 302 && HSTATUS != 301) || !HLOC[0] || sovi_google(HLOC, ytm_google, sizeof ytm_google) < 0) {
+        wipe(HLOC, sizeof HLOC); return fail("unexpected response from the player's sign-in page");
+    }
+    wipe(HLOC, sizeof HLOC); return 0;
+}
+static int ytm_listen_open(void) {
+    char ip[INET_ADDRSTRLEN];
+    if (ytm_lan_ip(ip, sizeof ip) < 0) return -1;
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return fail("socket: %s", strerror(errno));
+    int one = 1; setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    set_nb(fd);
+    struct sockaddr_in a; memset(&a, 0, sizeof a);
+    a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_ANY); a.sin_port = 0;
+    if (bind(fd, (struct sockaddr *)&a, sizeof a) < 0 || listen(fd, 8) < 0) {
+        int e = errno; close(fd); return fail("listen: %s", strerror(e));
+    }
+    socklen_t n = sizeof a;
+    if (getsockname(fd, (struct sockaddr *)&a, &n) < 0) { close(fd); return fail("getsockname: %s", strerror(errno)); }
+    ytm_lfd = fd;
+    xsnprintf(ytm_page, sizeof ytm_page, "http://%s:%d/", ip, ntohs(a.sin_port));
+    return 0;
+}
+static int ytm_login_begin(void) {
+    if (ytm_start_oauth() < 0) return -1;
+    if (ytm_listen_open() < 0) { wipe(ytm_google, sizeof ytm_google); return -1; }
+    return 0;
+}
+static void ytm_sendall(int fd, const char *p, size_t n) {
+    double dl = mono() + 2;
+    while (n) {
+        if (wait_fd(fd, POLLOUT, dl) <= 0) return;
+        ssize_t k = send(fd, p, n, 0);
+        if (k > 0) { p += (size_t)k; n -= (size_t)k; continue; }
+        if (k < 0 && (errno == EAGAIN || errno == EINTR)) continue;
+        return;
+    }
+}
+/* One connection: GET / 302s to the Google auth URL. The player (not us) receives
+   Google's code at /oauth2Redirect/YTM; sovi:// afterwards is only a UI hand-off. */
+static void ytm_listen_serve(void) {
+    if (ytm_lfd < 0 || !ytm_google[0]) return;
+    struct sockaddr_in p; socklen_t n = sizeof p;
+    int c = accept(ytm_lfd, (struct sockaddr *)&p, &n);
+    if (c < 0) return;
+    set_nb(c);
+    char req[2048]; size_t have = 0; double dl = mono() + 2;
+    while (have < sizeof req - 1) {
+        if (wait_fd(c, POLLIN, dl) <= 0) break;
+        ssize_t k = read(c, req + have, sizeof req - 1 - have);
+        if (k > 0) { have += (size_t)k; req[have] = 0; if (strstr(req, "\r\n\r\n")) break; continue; }
+        if (k == 0) break;
+        if (errno != EAGAIN && errno != EINTR) break;
+    }
+    int fav = have && (strncmp(req, "GET /favicon", 12) == 0);
+    if (!have || fav || strncmp(req, "GET /", 5) != 0) {
+        const char *h = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        ytm_sendall(c, h, strlen(h)); close(c); return;
+    }
+    char href[8192], *h = href;
+    for (const char *s = ytm_google; *s && h < href + sizeof href - 8; s++) {
+        if (*s == '&') { memcpy(h, "&amp;", 5); h += 5; }
+        else if (*s == '"') { memcpy(h, "&quot;", 6); h += 6; }
+        else if (*s == '<') { memcpy(h, "&lt;", 4); h += 4; }
+        else *h++ = *s;
+    }
+    *h = 0;
+    char body[8192];
+    int bl = snprintf(body, sizeof body,
+        "<!DOCTYPE html><html><head><meta charset=utf-8>"
+        "<meta name=viewport content=\"width=device-width,initial-scale=1\">"
+        "<title>YouTube Music</title></head><body>"
+        "<p><a href=\"%s\">Continue to Google</a></p>"
+        "<p>After Google, the phone may say it cannot open a link. That is OK "
+        "&mdash; the player is already signed in. You can close this tab.</p>"
+        "</body></html>", href);
+    if (bl < 0 || bl >= (int)sizeof body) { close(c); return; }
+    char head[512 + 4096];
+    int hl = snprintf(head, sizeof head,
+        "HTTP/1.1 302 Found\r\nLocation: %s\r\nContent-Type: text/html; charset=utf-8\r\n"
+        "Cache-Control: no-store\r\nConnection: close\r\nContent-Length: %d\r\n\r\n",
+        ytm_google, bl);
+    if (hl > 0 && hl < (int)sizeof head) { ytm_sendall(c, head, (size_t)hl); ytm_sendall(c, body, (size_t)bl); }
+    close(c);
+}
+static void ytm_print_qr(const char *url) {
+    if (!isatty(1) || !qr_prepare(url)) return;
+    struct winsize ws; int side = qr_n + 8;
+    if (ioctl(1, TIOCGWINSZ, &ws) == 0 && ws.ws_col >= side * 2 && ws.ws_row >= side + 2) qr_print();
+}
+static int ytm_login_cli(void) {
+    int y = ytm_present();
+    if (y < 0) { fprintf(stderr, "Error: %s\n", ERR); return 1; }
+    if (y) { printf("YouTube Music is already signed in.\n"); fflush(stdout); return 0; }
+    if (ytm_login_begin() < 0) { fprintf(stderr, "Error: %s\n", ERR); return 1; }
+    printf("%s\n", ytm_page); fflush(stdout);   /* first line is the short LAN URL, so a pipe stays a URL */
+    printf("Open this on your phone (same Wi-Fi). After Google, a 'cannot open' message is OK \xe2\x80\x94 the player is already signed in.\n");
+    ytm_print_qr(ytm_page);
+    printf("Waiting for YouTube Music (Ctrl-C to stop)...\n"); fflush(stdout);
+    double end = mono() + 300, next = 0;
+    int rc = 1;
+    while (mono() < end) {
+        if (got_sig) break;
+        if (mono() >= next) {
+            y = ytm_present();
+            if (y < 0) break;
+            if (y) { printf("YouTube Music signed in.\n"); fflush(stdout); rc = 0; break; }
+            next = mono() + 2;
+        }
+        struct pollfd pf; memset(&pf, 0, sizeof pf); pf.fd = ytm_lfd; pf.events = POLLIN;
+        double rem = next - mono(); if (rem < 0.05) rem = 0.05; if (rem > 0.2) rem = 0.2;
+        if (end - mono() < rem) rem = end - mono();
+        if (rem < 0) rem = 0;
+        xpoll(&pf, 1, (int)(rem * 1000) + 1);
+        if (got_sig) break;
+        if (pf.revents & POLLIN) ytm_listen_serve();
+    }
+    if (rc && !got_sig && y < 0) fprintf(stderr, "Error: %s\n", ERR);
+    else if (rc && !got_sig) fprintf(stderr, "Timed out waiting for YouTube Music.\n");
+    ytm_login_stop(); return rc;
+}
+static int svc_add_cli(void) {   /* --add-service: URL (+ QR on a big tty) of the player's Music Services page, then wait for a change */
+    if (svc_load() < 0) { fprintf(stderr, "Error: %s\n", ERR); return 1; }
+    char url[400]; svc_manage_url(url, sizeof url);
+    char *sig = svc_sig();
+    printf("%s\n", url);
+    printf("Open this on your phone (same Wi-Fi) to add or sign in to a music service on the player.\n");
+    ytm_print_qr(url);
+    printf("Waiting for the player's services to change (Ctrl-C to stop)...\n"); fflush(stdout);
+    double end = mono() + 300; int rc = 1, err = 0;
+    while (mono() < end && !got_sig) {
+        struct pollfd pf; memset(&pf, 0, sizeof pf); pf.fd = -1;
+        xpoll(&pf, 1, 2000);
+        if (got_sig) break;
+        if (svc_load() < 0) { err = 1; break; }
+        char *t = svc_sig(); rc = strcmp(t, sig) == 0; free(t);
+        if (!rc) break;
+    }
+    free(sig);
+    if (err) { fprintf(stderr, "Error: %s\n", ERR); return 1; }
+    if (rc && !got_sig) fprintf(stderr, "Timed out waiting for a change.\n");
+    if (rc) return 1;
+    printf("Streaming services:"); int n = 0;
+    for (int i = 0; i < NSV; i++) {
+        if (!svc_is_stream(&SV[i]) && !svc_is_spotify(&SV[i])) continue;
+        char d[160]; cpy(d, sizeof d, SV[i].display); sanitize(d);
+        printf("%s %s", n++ ? "," : "", d);
+    }
+    printf("%s\n", n ? "" : " none"); return 0;
+}
+#define SHELF_N 4   /* a scrollable shelf of covers shows this many, then "View All (N)" */
+static int ytm_circ, ytm_shelf_n;   /* the card being read is an artist (round cover); covers read in this shelf */
+/* /ui/prf?u=<url> forwards a play request; play the plain /Add, /Load or /Play it carries */
+static char *ytm_unwrap(char *uri) {
+    if (!uri || strncmp(uri, "/ui/prf?", 8)) return uri;
+    char *u = qparam(uri, "u");
+    if (u && (!strncmp(u, "/Add?", 5) || !strncmp(u, "/Load?", 6) || !strncmp(u, "/Play?", 6))) { free(uri); return u; }
+    free(u); return uri;
+}
+static void ytm_emit_card(Items *out, int kind, int selected, char *text, char *text2, char *browse, char *play, char *track,
+                          int in_row, const char *row_title, int *hdr_done, int *row_card) {
+    if (kind == 4) {   /* selectorMenu (YTM Filter chips, the search service switch) is not shown; never /ui/action */
+        free(text); free(text2); free(browse); free(play); free(track); ytm_circ = 0; return;
+    }
+    (void)selected;
+    if (kind == 2 && in_row) ytm_shelf_n++;
+    if (in_row && !*hdr_done && row_title && *row_title) {
+        Item h; memset(&h, 0, sizeof h); h.type = xstrdup("hdr"); h.text = xstrdup(row_title); items_push(out, &h); *hdr_done = 1;
+    }
+    if (in_row) *row_card = 1;
+    Item it; memset(&it, 0, sizeof it);
+    if ((!browse || !*browse) && text && !strcmp(text, "Library")) {
+        free(browse);
+        browse = xstrdup("/ui/browseMenuGroup?service=YTM&menuGroupId=YTM-Favourites");
+    }
+    if (kind == 1 && browse && *browse) {
+        it.type = xstrdup("link");
+        it.text = in_row ? ytm_indent(text) : xstrdup(text && *text ? text : "?");
+        it.text2 = text2; text2 = NULL;
+        it.bkey = browse; browse = NULL;
+        it.purl = play; play = NULL;
+    } else if (kind == 1) {
+        it.type = xstrdup("track"); it.text = ytm_label(track, text); it.text2 = text2; text2 = NULL; it.purl = play; play = NULL;
+    } else if (kind == 3) {
+        it.type = xstrdup("track"); it.text = xstrdup(text && *text ? text : "?"); it.purl = play; play = NULL;
+    } else {
+        int br = browse && *browse;
+        it.type = xstrdup(br ? "link" : "track"); it.text = ytm_indent(text); it.text2 = text2; text2 = NULL;
+        if (br) { it.bkey = browse; browse = NULL; }
+        it.purl = play; play = NULL;
+    }
+    if (ytm_circ && kind != 3 && (!it.text2 || !*it.text2)) { free(it.text2); it.text2 = xstrdup("artist"); }
+    ytm_circ = 0;
+    items_push(out, &it);
+    free(text); free(text2); free(browse); free(play); free(track);
+}
+/* A row (or titled list) ends. first = index of its first item. A shelf of covers with a View All is cut to SHELF_N. */
+static void ytm_end_row(Items *out, char **title, char **browse, char **view, int has_card, int first) {
+    if (!has_card) {
+        if (*browse && **browse) {
+            Item it; memset(&it, 0, sizeof it); it.type = xstrdup("link");
+            it.text = xstrdup(*title && **title ? *title : "?");
+            it.bkey = *browse; *browse = NULL;
+            items_push(out, &it);
+        }
+    } else if (*view && **view) {
+        int off = first < out->n && !strcmp(Z(out->v[first].type), "hdr") ? 1 : 0, cards = out->n - first - off;
+        if (ytm_shelf_n == cards && cards > SHELF_N) {
+            for (int i = first + off + SHELF_N; i < out->n; i++) item_free(&out->v[i]);
+            out->n = first + off + SHELF_N; items_gen++;
+        }
+        Item it; memset(&it, 0, sizeof it); it.type = xstrdup("link");
+        char t[40]; if (ytm_shelf_n) xsnprintf(t, sizeof t, "  View All (%d)", ytm_shelf_n); else cpy(t, sizeof t, "  View All");
+        it.text = xstrdup(t); it.bkey = *view; *view = NULL;
+        items_push(out, &it);
+    }
+    ytm_shelf_n = 0;
+    free(*title); *title = NULL; free(*browse); *browse = NULL; free(*view); *view = NULL;
+}
+/* <screen> -> flat list. depth is the open-tag count. A card records depth before it is pushed and is
+ * emitted when the matching close brings depth back. Past 32 open tags, further opens are counted in ovf
+ * and skipped so the close tags still line up. */
+static void ytm_parse(const char *xml, Items *out, char *sid, size_t sidcap) {
+    if (sid && sidcap) sid[0] = 0;
+    if (!xml) return;
+    int depth = 0, ovf = 0, ck = 0, cd = -1, csel = 0, hdr_done = 0, row_card = 0;
+    int row_d = -1, menu_d = -1, list_d = -1, sel_d = -1, row_first = 0;
+    char *ct = NULL, *c2 = NULL, *cb = NULL, *cp = NULL, *ctr = NULL, *rtitle = NULL, *rbrowse = NULL, *rview = NULL;
+    Tag tg; const char *xp = xml;
+    while ((xp = xml_next(xp, &tg))) {
+        if (tg.kind == 2) {
+            if (ovf) { ovf--; continue; }
+            if (depth) depth--;
+            if (ck && depth == cd) {
+                ytm_emit_card(out, ck, csel, ct, c2, cb, cp, ctr, row_d >= 0, rtitle, &hdr_done, &row_card);
+                ct = c2 = cb = cp = ctr = NULL; ck = 0; csel = 0;
+            }
+            if (menu_d >= 0 && depth == menu_d) menu_d = -1;
+            if (list_d >= 0 && depth == list_d) list_d = -1;
+            if (sel_d >= 0 && depth == sel_d) sel_d = -1;
+            if (row_d >= 0 && depth == row_d) { ytm_end_row(out, &rtitle, &rbrowse, &rview, row_card, row_first); row_d = -1; hdr_done = 0; row_card = 0; }
+            continue;
+        }
+        if (ovf || depth >= 32) { if (tg.kind == 1) ovf++; continue; }
+        if (depth == 0 && tag_is(&tg, "screen")) { char *id = tag_attr(&tg, "id"); if (id && sid) cpy(sid, sidcap, id); free(id); }
+        else if (tag_is(&tg, "row")) {
+            if (row_d >= 0) { ytm_end_row(out, &rtitle, &rbrowse, &rview, row_card, row_first); hdr_done = 0; row_card = 0; }
+            row_d = depth; rtitle = tag_attr(&tg, "title"); row_first = out->n;
+        } else if (tag_is(&tg, "header")) {
+            char *ti = tag_attr(&tg, "title"), *s1 = tag_attr(&tg, "subTitle"), *s2 = tag_attr(&tg, "subSubTitle");
+            Item h; memset(&h, 0, sizeof h); h.type = xstrdup("hdr"); h.text = xstrdup(ti && *ti ? ti : ""); h.text2 = ytm_join(s1, s2);
+            items_push(out, &h); free(ti); free(s1); free(s2);
+        } else if (tag_is(&tg, "menuAction")) menu_d = depth;
+        else if (tag_is(&tg, "selectorMenu")) sel_d = depth;
+        else if (tag_is(&tg, "list")) {   /* a titled list outside a row (search results) is a section like a row */
+            char *lt = tag_attr(&tg, "title");
+            if (row_d < 0 && lt && *lt) { row_d = depth; rtitle = lt; lt = NULL; row_first = out->n; hdr_done = 0; row_card = 0; }
+            free(lt); list_d = depth;
+        } else if (tag_is(&tg, "nextLink") && tg.kind == 1) {   /* more items: GET the url, a bare <list> answers */
+            const char *e = strchr(xp, '<'); char *u = e ? xdec(xp, (size_t)(e - xp)) : NULL;
+            if (u) {
+                char *a = u; while (*a && isws(*a)) a++;
+                size_t l = strlen(a); while (l && isws(a[l - 1])) l--;
+                if (l) { Item it; memset(&it, 0, sizeof it); it.type = xstrdup("more"); it.text = xstrdup("  More..."); it.bkey = xstrndup(a, l); items_push(out, &it); }
+                free(u);
+            }
+        }
+        else if (tag_is(&tg, "item") || tag_is(&tg, "largeThumbnail") || tag_is(&tg, "button")) {
+            if (ck) { ytm_emit_card(out, ck, csel, ct, c2, cb, cp, ctr, row_d >= 0, rtitle, &hdr_done, &row_card); ct = c2 = cb = cp = ctr = NULL; ck = 0; }
+            csel = 0;
+            if (tag_is(&tg, "largeThumbnail")) {
+                ck = 2; ct = tag_attr(&tg, "title"); c2 = tag_attr(&tg, "subTitle"); if (!c2) c2 = tag_attr(&tg, "subtitle");
+            } else if (tag_is(&tg, "button")) { ck = 3; ct = tag_attr(&tg, "text"); }
+            else if (sel_d >= 0 && depth > sel_d) {
+                char *sel = tag_attr(&tg, "selected");
+                ck = 4; ct = tag_attr(&tg, "text"); csel = sel && strcmp(sel, "false") && strcmp(sel, "0"); free(sel);
+            } else if (list_d >= 0 && depth > list_d) {
+                char *sub = tag_attr(&tg, "subTitle"), *sub2 = tag_attr(&tg, "subSubTitle"), *dur = tag_attr(&tg, "duration");
+                if (!sub) sub = tag_attr(&tg, "subtitle");
+                ck = 1; ct = tag_attr(&tg, "title"); if (!ct) ct = tag_attr(&tg, "text"); ctr = tag_attr(&tg, "track");
+                char *j = ytm_join(sub, sub2); c2 = ytm_join(j, dur); free(j); free(sub); free(sub2); free(dur);
+            }
+            if (ck) {
+                char *sh = tag_attr(&tg, "imageShape"), *ic = tag_attr(&tg, "iconShape"), *ot = tag_attr(&tg, "objectType");
+                ytm_circ = (sh && !strcmp(sh, "circle")) || (ic && !strcmp(ic, "circle")) || (ot && !strcasecmp(ot, "artist"));
+                free(sh); free(ic); free(ot); cd = depth;
+            }
+        } else if (tag_is(&tg, "action") || tag_is(&tg, "playAction")) {
+            char *ty = tag_attr(&tg, "type"), *uri = tag_attr(&tg, "URI");
+            char *svc = tag_attr(&tg, "service"), *rt = tag_attr(&tg, "resultType"), *at = tag_attr(&tg, "title");
+            if (uri && ty && !strcmp(ty, "context-browse")) {
+                char *ctx = ytm_context_url(svc, (at && *at) ? at : ct, rt, uri);
+                free(uri); uri = ctx;
+            }
+            if (uri && ty && !ytm_is_browse(ty)) uri = ytm_unwrap(uri);
+            if (uri && ck && strstr(uri, "type=Artist")) ytm_circ = 1;
+            if (!uri) { }
+            else if (ck == 2) { if (ytm_is_browse(ty)) ytm_set(&cb, uri); else ytm_set(&cp, uri); }
+            else if (ck == 1) { if (ytm_is_browse(ty)) ytm_set(&cb, uri); else if (!cp) cp = uri; else free(uri); }
+            else if (ck == 4 && ytm_is_browse(ty)) free(uri);
+            else if (ck == 3 || ck == 4) { if (!cp) cp = uri; else free(uri); }
+            else if (menu_d >= 0) ytm_set(&rview, uri);
+            else if (row_d >= 0 && ytm_is_browse(ty)) ytm_set(&rbrowse, uri);
+            else free(uri);
+            free(ty); free(svc); free(rt); free(at);
+        }
+        if (tg.kind == 1) depth++;
+        else if (ck && cd == depth) {
+            ytm_emit_card(out, ck, csel, ct, c2, cb, cp, ctr, row_d >= 0, rtitle, &hdr_done, &row_card);
+            ct = c2 = cb = cp = ctr = NULL; ck = 0; csel = 0;
+        }
+    }
+    if (ck) ytm_emit_card(out, ck, csel, ct, c2, cb, cp, ctr, row_d >= 0, rtitle, &hdr_done, &row_card);
+    else { free(ct); free(c2); free(cb); free(cp); free(ctr); }
+    if (row_d >= 0) ytm_end_row(out, &rtitle, &rbrowse, &rview, row_card, row_first);
+    else { free(rtitle); free(rbrowse); free(rview); }
+}
+static char *dup_unquote(const char *s) { char *d = xstrdup(s ? s : ""); unquote(d); return d; }
+static int radiotime_fill(const char *xml, const char *service, Items *out) {
+    Tag t; const char *p = xml;
+    while ((p = xml_next(p, &t))) {
+        if (!((t.kind == 1 || t.kind == 3) && tag_is(&t, "item"))) continue;
+        char *typ = tag_attr(&t, "type"), *text = tag_attr(&t, "text"), *sub = tag_attr(&t, "subtext");
+        char *url = tag_attr(&t, "URL"); if (!url) url = tag_attr(&t, "url");
+        char *fn = tag_attr(&t, "filename"), *key = tag_attr(&t, "key");
+        Item it; memset(&it, 0, sizeof it);
+        it.text = xstrdup(text && *text ? text : "?"); it.text2 = sub; sub = NULL;
+        int audio = typ && (!strcmp(typ, "audio") || !strcmp(typ, "track") || !strcmp(typ, "song"));
+        if (audio) {
+            it.type = xstrdup("track");
+            if (fn && *fn) { Buf u = {0}; bputs(&u, "/Add?playnow=1&file="); urlq(&u, fn, NULL, 1); it.purl = u.p; }
+            else if (url && *url) { char *raw = dup_unquote(url); Buf u = {0}; bputs(&u, "/Play?url="); urlq(&u, raw, NULL, 1); it.purl = u.p; free(raw); }
+        } else {
+            it.type = xstrdup("link");
+            const char *tgt = (url && *url) ? url : key;
+            if (tgt && *tgt) {
+                char *raw = dup_unquote(tgt);
+                if (raw[0] == '/') it.bkey = raw;
+                else { Buf u = {0}; bputs(&u, "/RadioBrowse?service="); urlq(&u, service ? service : "", NULL, 1); bputs(&u, "&url="); urlq(&u, raw, NULL, 1); it.bkey = u.p; free(raw); }
+            }
+        }
+        items_push(out, &it);
+        free(typ); free(text); free(sub); free(url); free(fn); free(key);
+    }
+    return 0;
+}
+static int search_parse(const char *xml, const char *service, Items *out) {
+    Tag t;
+    if (!xml || !xml_root(xml, &t)) return fail("Search: empty response");
+    if (tag_is(&t, "error")) {
+        char *d = xml_any_text(xml, "message"); if (!d || !d[0]) { free(d); d = xml_any_text(xml, "detail"); }
+        fail("Search: %s", d && *d ? d : "error"); free(d); return -1;
+    }
+    if (tag_is(&t, "screen")) { ytm_parse(xml, out, NULL, 0); return 0; }
+    if (tag_is(&t, "browse")) {
+        const char *p = xml;
+        while ((p = xml_next(p, &t))) if ((t.kind == 1 || t.kind == 3) && tag_is(&t, "item")) { Item it; item_from_tag(&it, &t); items_push(out, &it); }
+        return 0;
+    }
+    if (tag_is(&t, "radiotime")) return radiotime_fill(xml, service, out);
+    return fail("Search: not a list");
+}
+static int search_get(const char *path, const char *service, Items *out) {
+    Buf b = {0};
+    if (get(path, 8, &b) < 0) { bfree(&b); return -1; }
+    int rc = search_parse(b.p, service, out); bfree(&b); return rc;
+}
+/* The player's own search: GET /ui/Search?forService=<id>&q=TEXT, for the services the empty /ui/Search lists
+   (it answers an infoPanel when its Google call fails: "context canceled" is retried once). The service's catalog search
+   (svc_search_path, /RadioBrowse for YouTube Music) is only the fallback when /ui/Search is missing, fails or finds nothing. */
+static char *UI_SRCH;   /* " id id ..." from the empty /ui/Search, NULL until read */
+static int ui_search_has(const char *svc) {
+    if (!UI_SRCH) {
+        Buf b = {0}, l = {0};
+        if (get("/ui/Search", 5, &b) < 0) { bfree(&b); return 0; }
+        bputc(&l, ' ');
+        for (const char *p = b.p ? b.p : "", *k; (k = strstr(p, "CsearchService=")); p = k) {
+            k += 15; size_t n = strcspn(k, "&\"'<> ");
+            bcat(&l, k, n); bputc(&l, ' ');
+        }
+        bfree(&b); UI_SRCH = l.p;
+    }
+    char needle[100]; xsnprintf(needle, sizeof needle, " %s ", svc);
+    return strstr(UI_SRCH, needle) != NULL;
+}
+static char *infopanel_text(const char *xml) {   /* the infoPanel's text (attributes and content), or NULL when there is none */
+    const char *p = xml ? strstr(xml, "<infoPanel") : NULL;
+    if (!p) return NULL;
+    const char *e = strstr(p, "</infoPanel>"); if (!e) e = strstr(p, "/>"); if (!e) e = p + strlen(p);
+    Buf o = {0}; int tag = 0, sp = 1;
+    for (const char *c = p; c < e; c++) {   /* tag markup out; attribute values and content stay */
+        if (*c == '<') { tag = 1; if (!sp) { bputc(&o, ' '); sp = 1; } continue; }
+        if (*c == '>') { tag = 0; continue; }
+        if (tag && (*c == '"' || *c == '=')) { if (!sp) { bputc(&o, ' '); sp = 1; } continue; }
+        if (isws(*c)) { if (!sp) { bputc(&o, ' '); sp = 1; } continue; }
+        if (tag && !strncmp(c, "infoPanel", 9)) { c += 8; continue; }
+        bputc(&o, *c); sp = 0;
+    }
+    char *d = o.p ? xdec(o.p, o.n) : xstrdup("");
+    bfree(&o); if (!d[0]) { free(d); d = xstrdup("error"); }
+    return d;
+}
+static int ui_search(const char *svc, const char *q, Items *out) {   /* 0 = answered, -1 = failed, -2 = the player reported an error */
+    Buf p = {0}; int rc = -1;
+    bputs(&p, "/ui/Search?forService="); urlq(&p, svc, NULL, 1); bputs(&p, "&q="); urlq(&p, q ? q : "", NULL, 1);
+    for (int a = 0; a < 2; a++) {
+        Buf b = {0};
+        if (get(p.p, 12, &b) < 0) { bfree(&b); break; }
+        char *ip = infopanel_text(b.p);
+        if (ip) {
+            int again = a == 0 && strcasestr(ip, "context canceled");
+            fail("Search: %s", ip); free(ip); bfree(&b); rc = -2;
+            if (again) { xpoll(NULL, 0, 300); continue; }
+            break;
+        }
+        rc = search_parse(b.p, svc, out); bfree(&b); break;
+    }
+    bfree(&p); return rc;
+}
+static int svc_search_fill(const Svc *s, const char *q, Items *out) {
+    if (!s) return fail("Search: unknown service");
+    int any = 0;
+    if (ui_search_has(s->name)) {
+        int rc = ui_search(s->name, q, out);
+        if (rc == 0 && out->n) return 0;
+        if (rc == -2 || aborted) { items_free(out); return -1; }
+        if (rc == 0) any = 1;
+        items_free(out);
+    }
+    char *path = svc_search_path(s, q);
+    if (!path) return any ? 0 : fail("No search for %s", s->display ? s->display : s->name);
+    int rc = search_get(path, s->name, out); free(path);
+    if (rc == 0) return 0;
+    items_free(out); return any ? 0 : -1;
+}
+static int ytm_fetch(const char *path, Items *out) {
+    Buf b = {0};
+    if (get(path, 8, &b) < 0) { bfree(&b); return -1; }
+    Tag t;
+    if (!b.p || !xml_root(b.p, &t)) { fail("not a screen"); bfree(&b); return -1; }
+    if (tag_is(&t, "error")) {
+        char *d = xml_any_text(b.p, "detail"); if (!d || !d[0]) { free(d); d = xml_any_text(b.p, "message"); }
+        fail("%s", d && *d ? d : "error"); free(d); bfree(&b); return -1;
+    }
+    if (tag_is(&t, "screen") || tag_is(&t, "list")) {
+        char id[80]; ytm_parse(b.p, out, id, sizeof id);
+        if (!strcmp(id, "screen-YTM")) {   /* home only; Library is screen-YTM-Favourites */
+            Item it; memset(&it, 0, sizeof it); it.type = xstrdup("ytm-logout"); it.text = xstrdup("Sign out of YouTube Music"); items_push(out, &it);
+        }
+        bfree(&b); return 0;
+    }
+    if (tag_is(&t, "browse") || tag_is(&t, "radiotime")) {
+        char *svc = qparam(path, "service");
+        int rc = search_parse(b.p, svc, out);
+        free(svc); bfree(&b); return rc;
+    }
+    fail("not a screen: %.*s", t.nl, t.name); bfree(&b); return -1;
+}
+static void svc_root_items(Items *out) {   /* library root only. A /Services error still shows YTM sign-in and does not fail the library. */
+    char saved[sizeof ERR]; cpy(saved, sizeof saved, ERR);
+    int rc = svc_load();
+    if (rc < 0) { cpy(ERR, sizeof ERR, saved); }
+    int ytm = 0;
+    for (int i = 0; i < NSV; i++) {
+        const Svc *s = &SV[i]; int sp = svc_is_spotify(s);
+        if (!svc_is_stream(s) && !sp) continue;
+        if (!strcmp(s->name, "YTM")) ytm = 1;
+        Item it; memset(&it, 0, sizeof it);
+        it.text = xstrdup(s->display);
+        if (!sp) { Buf u = {0}; bputs(&u, "/ui/browseMenuGroup?service="); urlq(&u, s->name, NULL, 1); it.bkey = u.p; }
+        /* /Services does not say whether an account service is signed in: only YouTube Music (present <=> signed in) and radio are known */
+        if (sp) { it.type = xstrdup("svc-spot"); it.text2 = xstrdup("play from the Spotify app"); }
+        else if (s->type && !strcmp(s->type, "CloudService") && strcmp(s->name, "YTM")) { it.type = xstrdup("svc-unv"); it.text2 = xstrdup("not verified"); }
+        else it.type = xstrdup("link");
+        items_push(out, &it);
+    }
+    if (!ytm) {
+        Item it; memset(&it, 0, sizeof it); it.type = xstrdup("ytm-login"); it.text = xstrdup("Sign in to YouTube Music"); items_push(out, &it);
+    }
+}
+static void ytm_love(void) {
+    if (!S.ok || !S.love[0]) { say("No love action"); return; }
+    Buf b = {0};
+    if (get(S.love, 5, &b) < 0) { say("Error: %s", ERR); bfree(&b); return; }
+    char *m = xml_any_text(b.p ? b.p : "", "message");
+    say("%s", m && *m ? m : "Loved");
+    free(m); bfree(&b);
+}
+
 /* ---- library levels */
-static void level_free(Level *L) { items_free(&L->own); L->items = NULL; }
+static void level_free(Level *L) { items_free(&L->own); free(L->ytm); L->ytm = NULL; L->items = NULL; L->svc[0] = 0; }
 static int load(Level *L) {
+    if (L->ytm) {
+        Items nxt = {0};
+        if (ytm_fetch(L->ytm, &nxt) < 0) { items_free(&nxt); return -1; }
+        items_free(&L->own); L->own = nxt; L->items = &L->own; return 0;
+    }
+    if (L->ysearch) {
+        Items nxt = {0};
+        Svc *s = L->svc[0] ? svc_find(L->svc) : NULL;
+        if (!s && svc_load() == 0) s = svc_find(L->svc);
+        if (svc_search_fill(s, L->q, &nxt) < 0) { items_free(&nxt); return -1; }
+        items_free(&L->own); L->own = nxt; L->items = &L->own; return 0;
+    }
     if (L->flat) {
         int force = albums_ok && L->reload;
         if (!albums_ok || force) { say("Loading albums..."); draw(); }
@@ -1624,6 +2750,7 @@ static int load(Level *L) {
         Items n = {0};
         if (browse_q(L->key, L->q, &n, NULL, 0) < 0) { items_free(&n); return -1; }
         cpy(L->sk, sizeof L->sk, browse_sk);
+        if (!L->q[0] && !strcmp(L->key, ROOT)) svc_root_items(&n);
         items_free(&L->own); L->own = n; L->items = &L->own;
     }
     return 0;
@@ -1640,8 +2767,147 @@ static int open_level(const char *key, const char *title, int flat) {
 /* ---- library search (f): /Browse?key=<searchKey>&q=TEXT; the searchKey comes from the nearest level whose response
  * had one (a service like Qobuz/TuneIn has its own), else LocalMusic:Search. The result menu (Artists, Albums, Songs ...)
  * is pushed as a normal level, so Enter/a/A/h work as when browsing. */
+static int open_ytm(const char *path, const char *title) {
+    if (nstack >= 32) return fail("too deep");
+    Level *L = &stack[nstack]; memset(L, 0, sizeof *L);
+    cpy(L->title, sizeof L->title, title && *title ? title : "Service");
+    L->ytm = xstrdup(path ? path : ""); L->items = &L->own;
+    svc_from_path(L->svc, sizeof L->svc, path);
+    if (!L->svc[0] && nstack) cpy(L->svc, sizeof L->svc, stack[nstack - 1].svc);
+    if (load(L) < 0) { level_free(L); return -1; }
+    nstack++; return 0;
+}
+static int ytm_login_ui(int want_on) {   /* 1 = reached want_on, 0 = cancel/timeout, -1 = quit. Polls only while this line is up. */
+    char url[400], line[520];
+    if (want_on) {
+        if (ytm_login_begin() < 0) { say("%s", ERR); return 0; }
+        xsnprintf(line, sizeof line, "Sign in (Esc cancels): %s", ytm_page);
+        qr_show = qr_prepare(ytm_page);
+    } else {
+        ytm_cred_url(url, sizeof url);
+        xsnprintf(line, sizeof line, "Sign out (Esc cancels): %s", url);
+        qr_show = qr_prepare(url);
+    }
+    foot_override = line; foot_attr = A_REV;
+    double deadline = mono() + 300, next = mono();
+    int done = 0;
+    for (;;) {
+        if (ytm_lfd >= 0) ytm_listen_serve();
+        double now = mono();
+        if (now >= next) {
+            int y = ytm_present(); next = mono() + 2;
+            if (y >= 0 && y == want_on) { done = 1; break; }
+        }
+        if (mono() >= deadline) { say("YouTube Music: timed out"); break; }
+        draw();
+        double left = (next < deadline ? next : deadline) - mono();
+        int wait = (int)(left * 1000); if (wait < 50) wait = 50; if (wait > 200) wait = 200;
+        int k = read_key(wait);
+        if (got_sig || k == 'q' || k == 3) { done = -1; break; }
+        if (got_winch) { got_winch = 0; continue; }
+        if (k == 27 || k == 'h' || k == 127 || k == 8 || k == K_LEFT) { say("Cancelled"); break; }
+    }
+    foot_override = NULL; qr_show = 0; ytm_login_stop(); return done;
+}
+static void svc_reload_root(void) {   /* leave any service and read the library root (with /Services) again */
+    while (nstack > 1 && (stack[nstack - 1].ytm || stack[nstack - 1].ysearch)) { nstack--; level_free(&stack[nstack]); }
+    if (!strcmp(stack[0].key, ROOT) && !stack[0].flat) { if (load(&stack[0]) < 0) say("Error: %s", ERR); }
+}
+static void ytm_auth_done(int want_on) {
+    svc_reload_root();
+    if (want_on) {
+        say("Signed in to YouTube Music");
+        if (open_ytm("/ui/browseMenuGroup?service=YTM", "YouTube Music") < 0) say("Error: %s", ERR);
+    } else say("Signed out of YouTube Music");
+}
+/* QR + URL on the bottom line until Esc. The caller has just read /Services. With watch it polls /Services every 3 s
+   (only while this line is up) and closes when the list of services changes. At the end /Services is read once more.
+   1 = the services changed, 0 = closed, -1 = quit. */
+static int url_ui(const char *label, const char *url, int watch) {
+    char line[520]; xsnprintf(line, sizeof line, "%s (Esc closes): %s", label, url);
+    char *sig = svc_sig(), *t;
+    qr_show = qr_prepare(url); foot_override = line; foot_attr = A_REV;
+    double deadline = mono() + 600, next = mono() + 3;
+    int done = 0;
+    for (;;) {
+        if (watch && mono() >= next) {
+            next = mono() + 3;
+            if (svc_load() == 0) { t = svc_sig(); done = strcmp(t, sig) != 0; free(t); if (done) break; }
+        }
+        if (mono() >= deadline) break;
+        draw();
+        int k = read_key(200);
+        if (got_sig || k == 'q' || k == 3) { done = -1; break; }
+        if (got_winch) { got_winch = 0; continue; }
+        if (k == 27 || k == 'h' || k == 127 || k == 8 || k == K_LEFT) break;
+    }
+    foot_override = NULL; qr_show = 0;
+    if (done == 0 && svc_load() == 0) { t = svc_sig(); done = strcmp(t, sig) != 0; free(t); }
+    free(sig); return done;
+}
+static int svc_add_ui(void) {   /* C: the player's Music Services page as QR + URL; the root is read again afterwards */
+    if (svc_load() < 0) { say("Error: %s", ERR); return 0; }
+    char url[400]; svc_manage_url(url, sizeof url);
+    int r = url_ui("Add a service", url, 1);
+    if (r > 0) { svc_reload_root(); say("Streaming services updated"); }
+    return r < 0 ? -1 : 0;
+}
+static int svc_unverified_ui(const char *name, const char *title) {   /* 1 = done, -1 = quit */
+    char line[300];
+    xsnprintf(line, sizeof line, "%s is not verified: s sign in  b browse anyway  Esc cancels", title);
+    foot_override = line; foot_attr = A_REV; draw();
+    int k = modal_key(1); foot_override = NULL;
+    if (k == K_NONE) return -1;
+    if (k == 's') {
+        char url[400], lab[200];
+        svc_cred_url(url, sizeof url, name); xsnprintf(lab, sizeof lab, "Sign in to %s", title);
+        int r = url_ui(lab, url, 0);
+        if (r > 0) { svc_reload_root(); say("Streaming services updated"); }
+        return r < 0 ? -1 : 0;
+    }
+    if (k == 'b') {
+        Buf u = {0}; bputs(&u, "/ui/browseMenuGroup?service="); urlq(&u, name, NULL, 1);
+        if (open_ytm(u.p, title) < 0) say("Error: %s", ERR);
+        bfree(&u);
+    }
+    return 0;
+}
+static int in_service(void) {
+    for (int i = 0; i < nstack; i++) if (stack[i].ytm || stack[i].ysearch || stack[i].svc[0]) return 1;
+    return 0;
+}
+static Svc *svc_current(void) {
+    const char *name = NULL;
+    for (int i = nstack - 1; i >= 0; i--) if (stack[i].svc[0]) { name = stack[i].svc; break; }
+    if (!name) return NULL;
+    Svc *s = svc_find(name);
+    if (!s && svc_load() == 0) s = svc_find(name);
+    return s;
+}
+static void svc_search_ui(void) {
+    Svc *s = svc_current();
+    if (!s || !s->has_search) { say("No search for %s", s && s->display ? s->display : "this service"); return; }
+    char q[256], pr[200];
+    if (s->prompt && *s->prompt) {
+        size_t n = strlen(s->prompt);
+        int colon = s->prompt[n - 1] == ':' || s->prompt[n - 1] == '.' ;
+        xsnprintf(pr, sizeof pr, colon ? "%s " : "%s: ", s->prompt);
+    } else xsnprintf(pr, sizeof pr, "Search %s: ", s->display);
+    if (!prompt(pr, q, sizeof q) || !q[0]) { say("Cancelled"); return; }
+    if (nstack >= 32) { say("Error: too deep"); return; }
+    Level *L = &stack[nstack]; memset(L, 0, sizeof *L);
+    snprintf(L->title, sizeof L->title, "Search '%.140s'", q); cpy(L->q, sizeof L->q, q); L->ysearch = 1; L->items = &L->own;
+    cpy(L->svc, sizeof L->svc, s->name);
+    say("Searching... (Esc cancels)"); draw();
+    aborted = 0; abort_ok = 1; int lr = load(L); abort_ok = 0;
+    if (lr < 0) { level_free(L); if (aborted) say("Search cancelled"); else say("Search failed: %s", ERR); return; }
+    if (!L->own.n) { level_free(L); say("No results for '%.200s'", q); return; }
+    nstack++; say("%d results for '%.200s'", L->own.n, q);
+}
+
 #define SEARCH_FALLBACK "LocalMusic:Search"
 static void search_ui(void) {
+    if (in_service()) { svc_search_ui(); return; }
     char q[256];
     if (!prompt("Search: ", q, sizeof q) || !q[0]) { say("Cancelled"); return; }
     const char *sk = SEARCH_FALLBACK;
@@ -2195,6 +3461,7 @@ static int do_key(int k) {
         }
         bfree(&b);
     }
+    else if (k == 'F') ytm_love();
     else if (k == 'S') { Buf b = {0}; if (call(&b, "/Stop", NULL) < 0) say("Error: %s", ERR); bfree(&b); }
     else if (k == 'z') {   /* each /Sleep steps the timer: 15, 30, 45, 60, 90 min, off */
         Buf b = {0};
@@ -2206,6 +3473,7 @@ static int do_key(int k) {
     else if (k == 'w') pl_save();
     else if (k == 'L') pl_ui();
     else if (k == 'N') shares_ui();
+    else if (k == 'C') { if (svc_add_ui() < 0) return 1; }
     else if ((k == ',' || k == '.') && seek_to(pos_now() + (k == '.' ? 10 : -10), &S) < 0) say("Error: %s", ERR);
     else if (k == '?') help_screen();
     else if (k == 'G') group_ui();
@@ -2239,19 +3507,50 @@ static int do_key(int k) {
     else if (focus == 0 && items_n > 0) {
         if (L->sel > items_n - 1) L->sel = items_n - 1;
         Item *it = vi(L->sel);
-        if (k == '\n' || k == '\r' || k == 'l' || k == K_RIGHT) {
-            if (is_dir(it)) { if (open_level(it->bkey, it->text ? it->text : "?", is_albums_root(it)) < 0) say("Error: %s", ERR); }
+        const char *ty = Z(it->type);
+        int enter = k == '\n' || k == '\r' || k == 'l' || k == K_RIGHT;
+        if (enter && (!strcmp(ty, "hdr") || !strcmp(ty, "filter"))) { }   /* Filter chips are not emitted; never GET /ui/action */
+        else if (enter && (!strcmp(ty, "ytm-in") || !strcmp(ty, "ytm-login") || !strcmp(ty, "ytm-logout"))) {
+            if (!strcmp(ty, "ytm-in")) { if (open_ytm("/ui/browseMenuGroup?service=YTM", "YouTube Music") < 0) say("Error: %s", ERR); }
             else {
-                int n = add(it, 1, 0);
-                if (n < 0) say("Error: %s", ERR); else say("%s%s", n ? "Playing: " : "Cannot play: ", Z(it->text));
+                int want = !strcmp(ty, "ytm-login"), r = ytm_login_ui(want);
+                if (r < 0) return 1;
+                if (r > 0) ytm_auth_done(want);
+            }
+        } else if (enter && !strcmp(ty, "more")) {
+            int at = (int)(it - L->own.v); Items nxt = {0};
+            if (at < 0 || at >= L->own.n) { }
+            else {
+                char *u = xstrdup(Z(it->bkey));
+                say("Loading..."); draw();
+                if (ytm_fetch(u, &nxt) < 0) say("Error: %s", ERR);
+                else { int n = nxt.n; items_splice(&L->own, at, &nxt); say("%d more", n); }
+                items_free(&nxt); free(u);
+            }
+        } else if (enter && !strcmp(ty, "svc-spot")) {
+            say("Spotify: play from the Spotify app (Spotify Connect)");
+        } else if (enter && !strcmp(ty, "svc-unv")) {
+            char *sv = it->bkey ? qparam(it->bkey, "service") : NULL, tt[160]; cpy(tt, sizeof tt, Z(it->text));
+            int r = sv ? svc_unverified_ui(sv, tt) : 0; free(sv);
+            if (r < 0) return 1;
+        } else if (enter && is_dir(it) && it->bkey && it->bkey[0] == '/') {
+            const char *tt = it->text ? it->text : "?"; while (*tt == ' ') tt++;
+            if (open_ytm(it->bkey, *tt ? tt : "?") < 0) say("Error: %s", ERR);
+        } else if (enter && is_dir(it)) {
+            if (open_level(it->bkey, it->text ? it->text : "?", is_albums_root(it)) < 0) say("Error: %s", ERR);
+        } else if (enter) {
+            int n = add(it, 1, 0);
+            if (n < 0) say("Error: %s", ERR); else say("%s%s", n ? "Playing: " : "Cannot play: ", Z(it->text));
+            safe_refresh(1);
+        } else if (k == 'a' || k == 'A') {
+            if (!strcmp(ty, "hdr") || !strcmp(ty, "filter") || !strcmp(ty, "ytm-in") || !strcmp(ty, "ytm-login") || !strcmp(ty, "ytm-logout") || !strcmp(ty, "svc-spot") || !strcmp(ty, "svc-unv") || !strcmp(ty, "more")) { }
+            else {
+                int n = add(it, k == 'A', 0);
+                if (n < 0) say("Error: %s", ERR);
+                else if (n) say("%s%s", k == 'A' ? "Playing now: " : "Added: ", Z(it->text));
+                else say("Cannot add this item");
                 safe_refresh(1);
             }
-        } else if (k == 'a' || k == 'A') {
-            int n = add(it, k == 'A', 0);
-            if (n < 0) say("Error: %s", ERR);
-            else if (n) say("%s%s", k == 'A' ? "Playing now: " : "Added: ", Z(it->text));
-            else say("Cannot add this item");
-            safe_refresh(1);
         }
     }
     if (focus == 0 && (k == 'h' || k == 127 || k == 8 || k == K_LEFT)) {
@@ -3159,11 +4458,16 @@ static int lsdp_open(struct sockaddr_in *dsts, int cap, int *ndst) {
 #endif
     setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &one, sizeof one);
     struct sockaddr_in a; memset(&a, 0, sizeof a);
-    a.sin_family = AF_INET; a.sin_port = htons(LSDP_PORT); a.sin_addr.s_addr = INADDR_ANY;
-    if (bind(fd, (struct sockaddr *)&a, sizeof a) != 0) {
-        a.sin_port = 0;
-        if (bind(fd, (struct sockaddr *)&a, sizeof a) != 0) { close(fd); return -1; }
+    a.sin_family = AF_INET; a.sin_addr.s_addr = INADDR_ANY;
+    /* The test hook (BLUPLAY_LSDP_ADDR) only needs the unicast reply. Skip port 11430 there:
+     * SO_REUSEPORT would bind beside a controller that already owns 11430 and steal the reply. */
+    const char *ov = getenv("BLUPLAY_LSDP_ADDR");
+    if (!(ov && *ov)) {
+        a.sin_port = htons(LSDP_PORT);
+        if (bind(fd, (struct sockaddr *)&a, sizeof a) == 0) return fd;
     }
+    a.sin_port = 0;
+    if (bind(fd, (struct sockaddr *)&a, sizeof a) != 0) { close(fd); return -1; }
     return fd;
 }
 
@@ -3773,7 +5077,7 @@ static void usage(FILE *o) {
     fputs("bluplay " BLUPLAY_VERSION " - a minimalistic terminal music player for BluOS streamers\n\n"
           "usage: bluplay [options]                  start the full-screen player\n"
           "       bluplay [options] FILE|DIR...      play files now (rest of the folder queued after it), then the player\n"
-          "       bluplay [options] --status | --queue | --reindex | --shares | --discover\n\n"
+          "       bluplay [options] --status | --queue | --reindex | --shares | --discover | --ytm-login | --add-service\n\n"
           "options:\n"
           "  -H, --host HOST[:PORT]     player address (default: discovered via mDNS or LSDP)\n"
           "  -p, --port PORT            player HTTP port (default 11000)\n"
@@ -3794,6 +5098,9 @@ static void usage(FILE *o) {
           "      --queue                print the play queue and exit\n"
           "      --reindex              rescan the player's library and show progress\n"
           "      --shares               list the network shares the player indexes (N in the player manages them)\n"
+          "      --ytm-login            sign in to YouTube Music from a phone (no BluOS app), or say if already signed in\n"
+          "      --add-service          show a QR + URL for the player's Music Services page (add or sign in to a service), wait for the change\n"
+          "      --qr TEXT              print TEXT as a QR code and exit\n"
           "      --seek [+|-]SECONDS    jump to that position in the current track (+/-: relative) and exit\n"
           "      --group IP[:PORT]      add that player to this player's group (multi-room) and exit\n"
           "      --ungroup IP[:PORT]    remove that player from the group and exit\n"
@@ -3802,7 +5109,7 @@ static void usage(FILE *o) {
           "  -h, --help                 this help\n\n"
           "environment: BLUPLAY_HOST, BLUPLAY_PORT, BLUPLAY_LIBRARY_ROOT, BLUPLAY_PLAYER_ROOT, BLUPLAY_SHARES,\n"
           "             BLUPLAY_DB_OFFSET, BLUPLAY_RANDOM, BLUPLAY_SHUFFLE, BLUPLAY_REPEAT, BLUPLAY_SLEEP_FADE,\n"
-          "             BLUPLAY_SLEEP_END, BLUPLAY_DISCOVERY, BLUPLAY_CONFIG\n"
+          "             BLUPLAY_SLEEP_END, BLUPLAY_DISCOVERY, BLUPLAY_WEB_PORT, BLUPLAY_CONFIG\n"
           "Command-line flags override the environment, which overrides the config file.\n"
           "Press ? inside the player for key bindings (e.g. m mute, S stop, z sleep timer, P presets, J/K move in queue).\n", o);
 }
@@ -3904,7 +5211,7 @@ int main(int argc, char **argv) {
     else { cfg_default_path(CFG.cfgpath, sizeof CFG.cfgpath); if (CFG.cfgpath[0]) cfg_load(CFG.cfgpath, 0); }
     cfg_env();
 
-    enum { M_TUI, M_STATUS, M_QUEUE, M_REINDEX, M_SHARES, M_DISCOVER, M_GROUP, M_UNGROUP, M_SEEK } mode = M_TUI; const char *gip = NULL;
+    enum { M_TUI, M_STATUS, M_QUEUE, M_REINDEX, M_SHARES, M_DISCOVER, M_GROUP, M_UNGROUP, M_SEEK, M_YTMLOGIN, M_ADDSVC } mode = M_TUI; const char *gip = NULL, *qr_text = NULL;
     int no_ui = 0; char **files = xrealloc(NULL, (size_t)argc * sizeof(char *)); int nfiles = 0, only_files = 0;
     for (int i = 1; i < argc; i++) {
         char *a = argv[i], *val = NULL, opt[64];
@@ -3942,6 +5249,9 @@ int main(int argc, char **argv) {
         else if (!strcmp(opt, "--queue")) mode = M_QUEUE;
         else if (!strcmp(opt, "--reindex")) mode = M_REINDEX;
         else if (!strcmp(opt, "--shares")) mode = M_SHARES;
+        else if (!strcmp(opt, "--ytm-login")) mode = M_YTMLOGIN;
+        else if (!strcmp(opt, "--add-service")) mode = M_ADDSVC;
+        else if (!strcmp(opt, "--qr")) { NEEDVAL(); qr_text = val; }
         else if (!strcmp(opt, "--group") || !strcmp(opt, "--ungroup")) { NEEDVAL(); gip = val; mode = opt[2] == 'g' ? M_GROUP : M_UNGROUP; }
         else if (!strcmp(opt, "--seek")) { NEEDVAL(); gip = val; mode = M_SEEK; }
         else if (!strcmp(opt, "--no-ui")) no_ui = 1;
@@ -3949,12 +5259,15 @@ int main(int argc, char **argv) {
 #undef NEEDVAL
     }
     cfg_apply_shares();
+    if (qr_text) { free(files); return qr_cli(qr_text); }   /* before discovery: never touches a player */
     if (mode == M_DISCOVER) { free(files); return discover_cli(); }
     int interactive = mode == M_TUI && !no_ui && isatty(0) && isatty(1);
     if (pick_host(interactive, mode != M_TUI && mode != M_REINDEX && !nfiles, interactive && !nfiles) < 0) { free(files); return 1; }
     if (msg[0]) { msgt = wall(); have_note = 1; }
     if (mode == M_REINDEX) { reindex_cli(); free(files); return 0; }
     if (mode == M_SHARES) { free(files); return ns_cli(); }
+    if (mode == M_YTMLOGIN) { free(files); return ytm_login_cli(); }
+    if (mode == M_ADDSVC) { free(files); return svc_add_cli(); }
     if (mode == M_SEEK) {
         free(files); Status st; char *e; long v = strtol(gip, &e, 10);
         if (e == gip || *e) { fprintf(stderr, "bluplay: --seek needs a number of seconds\n"); return 2; }

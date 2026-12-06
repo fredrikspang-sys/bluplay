@@ -1,6 +1,6 @@
 # bluplay
 
-**A minimalistic terminal music player for BluOS streamers — browse your local music library by folder/album and manage the play queue. Nothing else: no streaming services, no radio, no settings menus.**
+**A minimalistic terminal music player for BluOS streamers — browse your local music library by folder/album, play the streaming services the player is signed in to (YouTube Music, Qobuz, TuneIn, Radio Paradise, …), and manage the play queue. No settings menus.**
 
 bluplay is a small, dependency-free C program that talks to a BluOS player (Bluesound, NAD, ...) over its
 HTTP API on your LAN. It is aimed at people who keep their music as files on a NAS or network share that
@@ -207,6 +207,38 @@ add or remove that player; any other key closes the list. The player bluplay con
 (BluOS `/AddSlave` and `/RemoveSlave`), so playback, queue and volume commands go to it and the grouped
 players follow. From a shell: `bluplay --group IP[:PORT]` and `bluplay --ungroup IP[:PORT]`.
 
+## Streaming services
+
+The library root lists every cloud or radio service the player reports in `/Services` (YouTube Music, Qobuz,
+TuneIn, Radio Paradise, and others once they are signed in or enabled on the player). Enter opens that
+service's home (`/ui/browseMenuGroup?service=…`); shelves, albums and playlists open the same way as YouTube
+Music; Enter plays a track or station, `a` queues, `A` plays now, `h` goes back, and `f` searches the current
+service when it offers search (YouTube Music uses Top Results; Radio Paradise has no search).
+
+A service opens as the player's own home: titled sections, each with its first items and a `View All (N)` entry
+(a shelf of covers shows four), songs with their duration, round covers marked `artist`, and `More...` where the
+player offers a next page. bluplay sends the official app's `/ui` headers (`x-sovi-ui-schema-version`,
+`x-sovi-schema-version`, `x-sovi-tz`, `x-sovi-ui-context`); without them the player answers only a flat list of
+section links. `f` searches the current service with the player's own `/ui/Search` (Enter starts it, Esc cancels it
+while it runs; a "context canceled" answer from the player is retried once), and shows the result in the same titled
+sections. The service's catalog search (for YouTube Music `/RadioBrowse?c=topresults`) is used only when `/ui/Search`
+is missing, fails or finds nothing.
+
+The services are listed in the player's own order. `/Services` does not say whether an account service such as
+Qobuz is signed in, so those are marked `not verified`: Enter then offers **s** to sign in (a QR and URL of the
+player's own sign-in page, to open on a phone) or **b** to browse anyway. Radio services and YouTube Music (which
+only appears when signed in) are not marked. Spotify is marked `play from the Spotify app`: BluOS plays it only
+through Spotify Connect, so there is nothing to browse.
+
+`C` (or `bluplay --add-service`) shows a QR and URL of the player's Music Services page, where services are added
+and signed in to, on a phone on the same Wi-Fi (no BluOS app). The screen closes by itself when the player's list
+of services changes and the library root is read again. `--add-service` prints the URL (and the QR on a large
+terminal), waits up to five minutes for the list to change and then prints the services.
+
+If YouTube Music is not signed in, the root shows **Sign in to YouTube Music** and the URL
+`http://<player>/credentials?service=YTM&noheader=1&schemaVersion=36` (open it in a browser; Esc
+cancels; the same page signs out). `F` loves the playing track when `/Status` offers it. `bluplay --ytm-login` starts a short-lived listener, prints a LAN URL and QR, and waits until the player is signed in (open the URL on a phone on the same Wi-Fi; the BluOS app is not required). After Google, the phone may say it cannot open a link — that is expected, and the player is already signed in. If already signed in, `--ytm-login` only says so. The QR needs a fairly large terminal.
+
 ## Keybindings
 
 Global (both panes):
@@ -225,6 +257,8 @@ Global (both panes):
 | `s` | shuffle on/off (player shuffles the current queue's play order) |
 | `r` | repeat: off -> queue -> track -> off |
 | `m` | mute on/off (the volume level is kept; `MUTED` in the top line) |
+| `C` | add a streaming service: QR + URL of the player's Music Services page |
+| `F` | love the playing YouTube Music track, when the player offers a love action |
 | `S` | stop (`Space` starts again) |
 | `z` | sleep timer: off -> 15 -> 30 -> 45 -> 60 -> 90 min -> off (`sleep Nm` in the top line); see *Sleep at zero* below |
 | `P` | presets: list the player's presets, `1`-`9` plays one |
@@ -273,7 +307,7 @@ expected to work, but have not been tested. Reports are welcome.
 
 ## Limitations
 
-- Local library only: no streaming services, internet radio or player settings (presets can only be played, with `P`).
+- Local library plus the streaming services the player is signed in to (YouTube Music sign-in happens in a browser, on the player). No player settings (presets can only be played, with `P`).
 - IPv4 only.
 - Grouping is basic: the player bluplay controls is always the group master, and at most 9 other players are listed.
 - Some modern terminal emoji/wide characters may be measured incorrectly (bluplay has its own small
