@@ -1,0 +1,38 @@
+<?xml version='1.0' encoding='utf-8'?>
+<screen xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="screen.xsd" version="1" screenTitle="Albums for you" id="screen-/RadioBrowse?service=YTM&amp;url=musicSections%2Fopaque001" refreshOnPlayerChange="true" service="YTM" navigationIcon="/Sources/images/YTMIcon.png?style=Default" navigationTitle="YouTube Music">
+  <list>
+    <item image="/Artwork?service=YTM&amp;c=16" title="Example Item 88" subTitle="Test Artist" subSubTitle="11 Tracks">
+      <action type="browse" URI="/ui/browseContext?service=YTM&amp;title=Example&amp;type=Album&amp;url=%2FAlbums%3Fservice%3DYTM%26albumid%3Dalbum271" resultType="screen" title="Example" service="YTM" />
+      <contextMenu type="browse" URI="/ui/ContextMenu?context=Album&amp;service=YTM&amp;title=Example&amp;albumid=album272" resultType="contextMenu" />
+    </item>
+    <item image="/Artwork?service=YTM&amp;c=17" title="Example Item 89" subTitle="Test Artist" subSubTitle="10 Tracks">
+      <action type="browse" URI="/ui/browseContext?service=YTM&amp;title=Example&amp;type=Album&amp;url=%2FAlbums%3Fservice%3DYTM%26albumid%3Dalbum273" resultType="screen" title="Example" service="YTM" />
+      <contextMenu type="browse" URI="/ui/ContextMenu?context=Album&amp;service=YTM&amp;title=Example&amp;albumid=album274" resultType="contextMenu" />
+    </item>
+    <item image="/Artwork?service=YTM&amp;c=18" title="Example Item 90" subTitle="Test Artist" subSubTitle="10 Tracks">
+      <action type="browse" URI="/ui/browseContext?service=YTM&amp;title=Example&amp;type=Album&amp;url=%2FAlbums%3Fservice%3DYTM%26albumid%3Dalbum275" resultType="screen" title="Example" service="YTM" />
+      <contextMenu type="browse" URI="/ui/ContextMenu?context=Album&amp;service=YTM&amp;title=Example&amp;albumid=album276" resultType="contextMenu" />
+    </item>
+    <item image="/Artwork?service=YTM&amp;c=19" title="Example Item 91" subTitle="Test Artist" subSubTitle="17 Tracks">
+      <action type="browse" URI="/ui/browseContext?service=YTM&amp;title=Example&amp;type=Album&amp;url=%2FAlbums%3Fservice%3DYTM%26albumid%3Dalbum277" resultType="screen" title="Example" service="YTM" />
+      <contextMenu type="browse" URI="/ui/ContextMenu?context=Album&amp;service=YTM&amp;title=Example&amp;albumid=album278" resultType="contextMenu" />
+    </item>
+    <item image="/Artwork?service=YTM&amp;c=20" title="Example Item 92" subTitle="Test Artist" subSubTitle="12 Tracks">
+      <action type="browse" URI="/ui/browseContext?service=YTM&amp;title=Example&amp;type=Album&amp;url=%2FAlbums%3Fservice%3DYTM%26albumid%3Dalbum279" resultType="screen" title="Example" service="YTM" />
+      <contextMenu type="browse" URI="/ui/ContextMenu?context=Album&amp;service=YTM&amp;title=Example&amp;albumid=album280" resultType="contextMenu" />
+    </item>
+    <item image="/Artwork?service=YTM&amp;c=21" title="Example Item 93" subTitle="Test Artist" subSubTitle="13 Tracks">
+      <action type="browse" URI="/ui/browseContext?service=YTM&amp;title=Example&amp;type=Album&amp;url=%2FAlbums%3Fservice%3DYTM%26albumid%3Dalbum281" resultType="screen" title="Example" service="YTM" />
+      <contextMenu type="browse" URI="/ui/ContextMenu?context=Album&amp;service=YTM&amp;title=Example&amp;albumid=album282" resultType="contextMenu" />
+    </item>
+    <item image="/Artwork?service=YTM&amp;c=22" title="Example Item 94" subTitle="Test Artist" subSubTitle="9 Tracks">
+      <action type="browse" URI="/ui/browseContext?service=YTM&amp;title=Example&amp;type=Album&amp;url=%2FAlbums%3Fservice%3DYTM%26albumid%3Dalbum283" resultType="screen" title="Example" service="YTM" />
+      <contextMenu type="browse" URI="/ui/ContextMenu?context=Album&amp;service=YTM&amp;title=Example&amp;albumid=album284" resultType="contextMenu" />
+    </item>
+    <item image="/Artwork?service=YTM&amp;c=23" title="Example Item 95" subTitle="Test Artist" subSubTitle="9 Tracks">
+      <action type="browse" URI="/ui/browseContext?service=YTM&amp;title=Example&amp;type=Album&amp;url=%2FAlbums%3Fservice%3DYTM%26albumid%3Dalbum285" resultType="screen" title="Example" service="YTM" />
+      <contextMenu type="browse" URI="/ui/ContextMenu?context=Album&amp;service=YTM&amp;title=Example&amp;albumid=album286" resultType="contextMenu" />
+    </item>
+  </list>
+  <expiry seconds="3599" onExpiry="invalidate" />
+</screen>

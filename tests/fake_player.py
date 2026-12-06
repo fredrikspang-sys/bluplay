@@ -36,6 +36,13 @@ Test-only control endpoint: /_x?resetq=N&song=I&state=play|pause|stop&vol=V
   /_x?ytm=0|1  YouTube Music signed out / in (default in). /_x?loved=1 lists love actions received.
   /_x?extra=0|1  the player also offers Spotify and Tidal (default 0: not enabled). /_x?manage=sovi|ok sets the url of
        <services> to a sovi:// link (must be ignored) or back to /redirectToCp?href=/services?... (default).
+  /_x?live=1  the YTM home, its View All pages and /ui/Search answer like the live player (sanitised captures in
+       tests/fixtures/*-live.xml); the home is a flat list of section links unless the request carries the x-sovi-ui-*
+       headers. /ui/Search lists LocalMusic, Qobuz, Airable, TuneIn and YTM; YTM and Qobuz answer a search (the others answer
+       an empty screen, so the service's own catalog search is the fallback). /_x?cancel=N: the next N /ui/Search?q= answers are an infoPanel "context canceled".
+       /_x?searchlag=S delays /ui/Search?q= by S seconds. /_x?uih=<path> returns the x-sovi headers last seen on <path>
+       ("schema=7;api=35;tz=..;ctx={json}", empty when none). /_x?more=1 adds a nextLink to the YTM search Songs list
+       (synthetic: the live format of nextLink is the Nightdeck one, a bare <list> answers a GET of its url).
   The web port serves /services (the Music Services page) and /credentials?service=<id> (any service).
 """
 import http.server, socketserver, urllib.parse as up, sys, time, os, random, hashlib, threading, re
@@ -59,7 +66,11 @@ def make_queue(n): return [dict(t="Track %d" % (i + 1), a="Queue Artist", b="Que
 
 Q = make_queue(int(os.environ.get("FAKE_QN", "4")))
 S = {"state": "play", "vol": 40, "db": -40, "pid": 1, "song": 0, "base": 0.0, "t0": time.time(), "idx_t0": 0, "idx_dur": 0, "shuffle": 0, "repeat": 2, "mute": 0, "sleep": 0, "fixed": 0}
-EXTRA = {"on": 0, "manage": "ok"}   # /_x?extra=0|1, /_x?manage=sovi|ok
+EXTRA = {"on": 0, "manage": "ok", "live": 0, "cancel": 0, "lag": 0.0, "more": 0}
+UIH = {}   # path -> x-sovi headers of the last request
+def fx(name):
+    t = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures", name), encoding="utf-8").read()
+    return t[t.index("?>") + 2:].lstrip() if t.startswith("<?xml") else t   # /_x?extra=0|1, /_x?manage=sovi|ok
 YTM = {"on": 1, "filter": "music"}   # /_x?ytm=0|1; filter set by /ui/action?Cfilter=
 LOVED = []
 YTM_TITLES = {
@@ -355,6 +366,12 @@ class H(http.server.BaseHTTPRequestHandler):
         u = up.urlparse(self.path); p = u.path; qs = up.parse_qs(u.query, keep_blank_values=True)
         g = lambda k, d=None: qs.get(k, [d])[0]
         x = ""
+        if p.startswith("/ui/"):
+            h = self.headers; ui = h.get("x-sovi-ui-schema-version") or ""
+            import base64
+            try: cx = base64.b64decode(h.get("x-sovi-ui-context") or "").decode()
+            except Exception: cx = ""
+            UIH[p] = "" if not ui else "schema=%s;api=%s;tz=%s;ctx=%s" % (ui, h.get("x-sovi-schema-version"), h.get("x-sovi-tz"), cx)
         role = self.server.server_port
         if role == SPORT:
             if p == "/Settings": return self.reply(settings(g("id", "")))
@@ -411,6 +428,11 @@ class H(http.server.BaseHTTPRequestHandler):
             if "addsharefail" in qs: NS["fail"] = int(g("addsharefail"))
             if "creds" in qs: x = '<creds user=%s pwlen="%d"/>' % (qa(NS["user"]), NS["pwlen"])
             if "dellog" in qs: x = "<dellog>%s</dellog>" % "".join('<id id="%d"/>' % i for i in DELLOG)
+            if "live" in qs: EXTRA["live"] = 1 if g("live") != "0" else 0
+            if "cancel" in qs: EXTRA["cancel"] = int(g("cancel"))
+            if "searchlag" in qs: EXTRA["lag"] = float(g("searchlag"))
+            if "more" in qs: EXTRA["more"] = 1 if g("more") != "0" else 0
+            if "uih" in qs: x = "<uih>%s</uih>" % escape(UIH.get(g("uih"), ""))
             if "extra" in qs: EXTRA["on"] = 1 if g("extra") != "0" else 0
             if "manage" in qs: EXTRA["manage"] = g("manage")
             if "ytm" in qs: YTM["on"] = 1 if g("ytm") != "0" else 0
@@ -510,7 +532,9 @@ class H(http.server.BaseHTTPRequestHandler):
                  '%s%s</services>') % (extra, ytm)
         elif p == "/ui/browseMenuGroup":
             svc = g("service")
-            if svc == "YTM": x = FAV if g("menuGroupId") == "YTM-Favourites" else ytm_home()
+            if svc == "YTM" and EXTRA["live"] and g("menuGroupId") != "YTM-Favourites":
+                x = fx("ytm-home-live.xml") if UIH.get(p) else ytm_home()
+            elif svc == "YTM": x = FAV if g("menuGroupId") == "YTM-Favourites" else ytm_home()
             elif svc == "Qobuz": x = QOBUZ
             elif svc == "TuneIn": x = TUNEIN
             elif svc == "Airable": x = AIRABLE
@@ -526,7 +550,30 @@ class H(http.server.BaseHTTPRequestHandler):
             if svc == "Qobuz": x = QOBUZ_OBJECTS
             elif svc == "TuneIn": x = TUNEIN_OBJECTS
             elif svc == "Airable": x = AIRABLE_OBJECTS
+            elif svc == "YTM" and EXTRA["live"] and "musicSections" in (g("url") or ""): x = fx("ytm-section-live.xml")
             else: x = VIEWALL
+        elif p == "/ui/Search":
+            if not EXTRA["live"]: return self.reply("", 404)
+            fs = g("forService")
+            if fs is None: x = fx("ui-search-live.xml")
+            elif g("q") is None: x = fx("ui-search-live.xml")
+            else:
+                if EXTRA["lag"]: time.sleep(EXTRA["lag"])
+                if EXTRA["cancel"] > 0:
+                    EXTRA["cancel"] -= 1
+                    x = '<screen id="screen-YTM-Search" service="YTM"><infoPanel><title>Search</title><message>rpc error: context canceled</message></infoPanel></screen>'
+                elif fs == "YTM":
+                    x = fx("ytm-search-live.xml")
+                    if EXTRA["more"]:
+                        x = x.replace("<list title=\"Songs\">", "<list title=\"Songs\">\n    <nextLink>/ui/more?page=2</nextLink>", 1)
+                elif fs == "Qobuz":
+                    x = ('<screen id="screen-Qobuz-Search" service="Qobuz">'
+                         '<list title="Songs"><item title="Example Qobuz Song" subTitle="Test Artist" duration="2:01"><action type="player-link" URI="/Add?playnow=1&amp;file=Qobuz:track1"/></item></list>'
+                         '<list title="Albums"><item title="Example Qobuz Album" subTitle="Test Artist"><action type="browse" URI="/ui/browseContext?service=Qobuz&amp;title=Example&amp;type=Album&amp;url=%2FAlbums%3Fservice%3DQobuz%26albumid%3Dq1"/></item></list></screen>')
+                else: x = '<screen id="screen-%s-Search" service="%s"></screen>' % (fs, fs)
+        elif p == "/ui/more":
+            x = ('<list><item title="Example Song 6" subTitle="Example Artist 1" duration="3:16"><action type="player-link" URI="/ui/prf?u=%2FAdd%3Fplaynow%3D1%26file%3DYTM%253Atracks%252Ftrack906"/></item>'
+                 '<item title="Example Song 7" subTitle="Example Artist 1" duration="3:17"><action type="player-link" URI="/ui/prf?u=%2FAdd%3Fplaynow%3D1%26file%3DYTM%253Atracks%252Ftrack907"/></item></list>')
         elif p == "/Albums" and g("service") in ("YTM", "Qobuz"):
             x = '<albums service="%s"><album title="Example"/></albums>' % g("service")
         elif p == "/ui/action":

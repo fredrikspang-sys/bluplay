@@ -596,7 +596,10 @@ try:
         ky(b"g"); ky(b"e"); ky(b"\r")
         ok("UI: Qobuz album opens browseContext", wt(lambda: "Play all" in tx() and "Example Album" in tx() and "Example Song" in tx(), 8), tx())
         ky(b"h"); ky(b"f"); ok("UI: f in Qobuz asks for a search", wt(lambda: "Search Qobuz" in tx()), tx()[-160:])
-        ky(b"test"); ky(b"\r"); ok("UI: Qobuz search lists categories", wt(lambda: "Songs" in tx() and "Albums" in tx() and "Artists" in tx(), 8), tx())
+        cut = len(open(os.path.join(TMP, "req.log")).read()); ky(b"test"); ky(b"\r")
+        ok("UI: without /ui/Search, Qobuz falls back to its catalog search once (the mock answers 404 like firmware 4.18) and chains nothing",
+           wt(lambda: "Search failed" in tx(), 8) and "/Search?service=Qobuz" in open(os.path.join(TMP, "req.log")).read()[cut:]
+           and "/RadioBrowse" not in open(os.path.join(TMP, "req.log")).read()[cut:] and "/Browse?key" not in open(os.path.join(TMP, "req.log")).read()[cut:], tx()[-200:])
         ky(b"h"); ky(b"h"); ky(b"h"); ky(b"g"); ky(b"t"); ky(b"\r")
         ok("UI: TuneIn home", wt(lambda: "For You" in tx() and "Favorites" in tx(), 8), tx())
         ky(b"g"); ky(b"f"); ky(b"\r"); ok("UI: TuneIn shelf lists a station", wt(lambda: "Example Station" in tx(), 8), tx())
@@ -722,6 +725,77 @@ try:
         ok("UI: C then Esc closes without a change", wt(lambda: "Esc closes" not in tx() and "Spotify" in tx(), 4), tx())
         code, rw = quit(); ok("UI: services session quits cleanly", code == 0 and not BAD.search(rw), (code, BAD.search(rw)))
         srv("/_x?extra=0&manage=ok")
+
+        # ---- the live-style YTM home and search (sanitised captures of a real player in tests/fixtures)
+        srv("/_x?resetq=20&song=0&state=play&vol=40&fixed=0"); srv("/_x?ytm=1&extra=0&live=1&cancel=0&searchlag=0&more=0")
+        sc, tx, wt, ky, quit = session(ui_rows=60, ui_cols=120, TZ="Europe/Oslo")
+        ok("UI: live session starts", wt(lambda: "Queue (20)" in tx() and "Alpha" in tx(), 10), tx())
+        ky(b"h"); ky(b"g"); ky(b"y"); ky(b"\r")
+        ok("UI: live home arrives as shelves", wt(lambda: "Mixed for you" in tx() and "Speed dial" in tx(), 8), tx())
+        hdrs = srv("/_x?uih=/ui/browseMenuGroup")
+        ok("UI: every /ui/ request carries the x-sovi headers (schema 7, api 35, zone, context {v:1,Ss:YTM})",
+           "schema=7;api=35;tz=Europe/Oslo;ctx={\"v\":1,\"Ss\":\"YTM\"}" in hdrs, hdrs)
+        t = tx()
+        ok("UI: home has the All/Music/Podcasts filters and a Library entry", all(w in t for w in ("All", "Music", "Podcasts", "Library")), t[:600])
+        ok("UI: song rows show the duration", "Example Item 1  - 3:43" in t, t[:900])
+        ok("UI: a shelf of covers shows four, then View All (8)", re.search(r"Example Item 9\b", t) and not re.search(r"Example Item 10\b", t) and "View All (8)" in t, t)
+        ok("UI: shelf covers show the artist", "Example Item 6  - Test Artist" in t, t[:1200])
+        ky(b"/"); ky(b"View All (8)"); ky(b"\r"); ky(b"\r")
+        ok("UI: View All opens the full section", wt(lambda: "Example Item 88  - Test Artist - 11 Tracks" in tx() and "Albums for you" not in tx() or "Example Item 88" in tx(), 8), tx())
+        ky(b"h"); ky(b"h") if "Mixed for you" not in tx() else None
+        ok("UI: back on the home", wt(lambda: "Mixed for you" in tx(), 6), tx())
+        cut = len(rlog()); ky(b"/"); ky(b"Example Item 1\r"); ky(b"\r")
+        ok("UI: Enter on a song plays the plain /Add (not /ui/prf)", wt(lambda: "/Add?playnow=1&file=YTM" in rlog()[cut:] and "/ui/prf" not in rlog()[cut:], 6), rlog()[cut:][-300:])
+        ky(b"/", 0.3); ky(b"\x1b", 0.4)
+
+        ky(b"f"); ok("UI: f asks for a search", wt(lambda: "Search YouTube Music" in tx(), 4), tx()[-160:])
+        cut = len(rlog()); ky(b"example"); ky(b"\r")
+        ok("UI: search results come in titled sections", wt(lambda: all(w in tx() for w in ("Top Results", "Albums", "Artists", "Playlists", "Songs", "Podcasts", "Episodes")), 10), tx())
+        t = tx(); log = rlog()[cut:]
+        ok("UI: search uses /ui/Search?forService=YTM&q= and nothing chained after it", "/ui/Search?forService=YTM&q=example" in log and "/RadioBrowse" not in log and "/Browse?key" not in log, log)
+        shdr = srv("/_x?uih=/ui/Search")
+        ok("UI: the search request carries the headers with the service context", "schema=7;api=35;tz=Europe/Oslo;ctx={\"v\":1,\"Ss\":\"YTM\"}" in shdr, shdr)
+        ok("UI: artists are marked, songs show artist and duration", "Example Artist 1  - artist" in t and "Example Song 1  - Example Artist 1 - Example Album 1" in t
+           and "Example Album 1  - Example Artist 1 - 9 Tracks" in t, t)
+        ok("UI: the service switch of the result screen is not offered as filters", "TuneIn" not in t and "Qobuz" not in t, t)
+        ok("UI: sections with more have View All", t.count("View All") >= 4, t.count("View All"))
+        ky(b"h")
+        # Esc cancels a search in flight, without a fallback request
+        srv("/_x?searchlag=3"); cut = len(rlog()); ky(b"f"); ky(b"example"); ky(b"\r", 0.3)
+        ok("UI: Searching... is shown at once", wt(lambda: "Searching... (Esc cancels)" in tx(), 2), tx()[-160:])
+        t0 = time.time(); ky(b"\x1b", 0.2)
+        ok("UI: Esc cancels the search in flight", wt(lambda: "Search cancelled" in tx(), 2) and time.time() - t0 < 2.5, tx()[-160:])
+        time.sleep(3.2); ok("UI: a cancelled search does not fall back", "/RadioBrowse" not in rlog()[cut:], rlog()[cut:])
+        srv("/_x?searchlag=0")
+        # "context canceled" is retried once after ~300 ms, then shown
+        srv("/_x?cancel=1"); cut = len(rlog()); ky(b"f"); ky(b"example"); ky(b"\r")
+        ok("UI: a context-canceled answer is retried once and then succeeds", wt(lambda: "Top Results" in tx(), 10) and rlog()[cut:].count("/ui/Search?forService=YTM") == 2, (rlog()[cut:], tx()[-120:]))
+        ky(b"h"); srv("/_x?cancel=5"); cut = len(rlog()); ky(b"f"); ky(b"example"); ky(b"\r")
+        ok("UI: a persistent context-canceled error is shown after the one retry, with no fallback", wt(lambda: "context canceled" in tx() and "Search failed" in tx(), 10)
+           and rlog()[cut:].count("/ui/Search?forService=YTM") == 2 and "/RadioBrowse" not in rlog()[cut:], (rlog()[cut:], tx()[-160:]))
+        srv("/_x?cancel=0")
+        # nextLink: More... appends the next page
+        srv("/_x?more=1"); ky(b"f"); ky(b"example"); ky(b"\r")
+        ok("UI: a nextLink shows More...", wt(lambda: "More..." in tx(), 10), tx())
+        ky(b"/"); ky(b"More\r"); ky(b"\r"); ky(b"h")   # Enter on More..., then h clears the filter
+        ok("UI: More... appends the next page in place", wt(lambda: "Example Song 6" in tx() and "Example Song 7" in tx() and "More..." not in tx(), 6), tx())
+        srv("/_x?more=0")
+        def to_root():
+            for _ in range(5): ky(b"h", 0.2)
+        # Qobuz answers /ui/Search itself
+        to_root(); ky(b"g"); ky(b"q"); ky(b"\r"); ky(b"b")
+        ok("UI: Qobuz opens (browse anyway)", wt(lambda: "New Albums" in tx(), 8), tx())
+        cut = len(rlog()); ky(b"f"); ky(b"test"); ky(b"\r")
+        ok("UI: Qobuz search uses /ui/Search and shows its sections", wt(lambda: "Example Qobuz Song  - Test Artist - 2:01" in tx() and "Albums" in tx(), 8)
+           and "/ui/Search?forService=Qobuz" in rlog()[cut:] and "/Search?service=Qobuz" not in rlog()[cut:], (rlog()[cut:], tx()[-200:]))
+        # a listed service whose /ui/Search answer is empty falls back to its own catalog search, once
+        to_root(); ky(b"g"); ky(b"t"); ky(b"\r")
+        ok("UI: TuneIn opens", wt(lambda: "For You" in tx(), 8), tx())
+        cut = len(rlog()); ky(b"f"); ky(b"news"); ky(b"\r")
+        ok("UI: an empty /ui/Search answer falls back to the catalog search once", wt(lambda: "News Radio" in tx() or "Stations" in tx(), 8)
+           and "/ui/Search?forService=TuneIn" in rlog()[cut:] and rlog()[cut:].count("/RadioBrowse") == 1 and "/Browse?key" not in rlog()[cut:], rlog()[cut:])
+        code, rw = quit(); ok("UI: live session quits cleanly", code == 0 and not BAD.search(rw), (code, BAD.search(rw)))
+        srv("/_x?live=0&cancel=0&searchlag=0&more=0")
 finally:
     fake.kill(); mdns.kill(); lsdp.kill(); shutil.rmtree(TMP, ignore_errors=True)
 print("\n%d/%d checks passed" % (total - fails, total))

@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<screen xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="screen.xsd" version="1" screenTitle="Search" id="screen-YTM-Search" refreshOnPlayerChange="true" service="YTM">
+  <selectorMenu replaceScreen="false">
+    <item icon="/images/LibraryIcon.png?style=Default" text="Library">
+      <action type="browse" URI="/ui/Search?CsearchService=LocalMusic" resultType="screen" title="Search"></action>
+    </item>
+    <item icon="/Sources/images/QobuzIcon.png?style=Default" text="Qobuz">
+      <action type="browse" URI="/ui/Search?CsearchService=Qobuz" resultType="screen" title="Search"></action>
+    </item>
+    <item icon="/Sources/images/BluOSRadioIcon.png?style=Default" text="Radio">
+      <action type="browse" URI="/ui/Search?CsearchService=Airable" resultType="screen" title="Search"></action>
+    </item>
+    <item icon="/Sources/images/TuneInIcon.png?style=Default" text="TuneIn">
+      <action type="browse" URI="/ui/Search?CsearchService=TuneIn" resultType="screen" title="Search"></action>
+    </item>
+    <item icon="/Sources/images/YTMIcon.png?style=Default" text="YouTube Music" selected="true">
+      <action type="browse" URI="/ui/Search?CsearchService=YTM" resultType="screen" title="Search"></action>
+    </item>
+  </selectorMenu>
+  <search prompt="Search YouTube Music..." parameterName="q" type="browse" URI="/ui/Search?forService=YTM" resultType="screen" title="Search" service="YTM"></search>
+</screen>

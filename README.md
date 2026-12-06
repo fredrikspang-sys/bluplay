@@ -215,6 +215,15 @@ service's home (`/ui/browseMenuGroup?service=…`); shelves, albums and playlist
 Music; Enter plays a track or station, `a` queues, `A` plays now, `h` goes back, and `f` searches the current
 service when it offers search (YouTube Music uses Top Results; Radio Paradise has no search).
 
+A service opens as the player's own home: titled sections, each with its first items and a `View All (N)` entry
+(a shelf of covers shows four), songs with their duration, round covers marked `artist`, and `More...` where the
+player offers a next page. bluplay sends the official app's `/ui` headers (`x-sovi-ui-schema-version`,
+`x-sovi-schema-version`, `x-sovi-tz`, `x-sovi-ui-context`); without them the player answers only a flat list of
+section links. `f` searches the current service with the player's own `/ui/Search` (Enter starts it, Esc cancels it
+while it runs; a "context canceled" answer from the player is retried once), and shows the result in the same titled
+sections. The service's catalog search (for YouTube Music `/RadioBrowse?c=topresults`) is used only when `/ui/Search`
+is missing, fails or finds nothing.
+
 The services are listed in the player's own order. `/Services` does not say whether an account service such as
 Qobuz is signed in, so those are marked `not verified`: Enter then offers **s** to sign in (a QR and URL of the
 player's own sign-in page, to open on a phone) or **b** to browse anyway. Radio services and YouTube Music (which
