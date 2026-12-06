@@ -736,7 +736,8 @@ try:
         ok("UI: every /ui/ request carries the x-sovi headers (schema 7, api 35, zone, context {v:1,Ss:YTM})",
            "schema=7;api=35;tz=Europe/Oslo;ctx={\"v\":1,\"Ss\":\"YTM\"}" in hdrs, hdrs)
         t = tx()
-        ok("UI: home has the All/Music/Podcasts filters and a Library entry", all(w in t for w in ("All", "Music", "Podcasts", "Library")), t[:600])
+        ok("UI: home has a Library entry and no All/Music/Podcasts filter chips", "/ Library" in t and "Music  - selected" not in t and "Podcasts" not in t, t[:800])
+        ok("UI: opening the home sends no /ui/action", "/ui/action" not in rlog(), [u for u in rlog() if "ui/action" in u])
         ok("UI: song rows show the duration", "Example Item 1  - 3:43" in t, t[:900])
         ok("UI: a shelf of covers shows four, then View All (8)", re.search(r"Example Item 9\b", t) and not re.search(r"Example Item 10\b", t) and "View All (8)" in t, t)
         ok("UI: shelf covers show the artist", "Example Item 6  - Test Artist" in t, t[:1200])
@@ -779,6 +780,8 @@ try:
         ok("UI: a nextLink shows More...", wt(lambda: "More..." in tx(), 10), tx())
         ky(b"/"); ky(b"More\r"); ky(b"\r"); ky(b"h")   # Enter on More..., then h clears the filter
         ok("UI: More... appends the next page in place", wt(lambda: "Example Song 6" in tx() and "Example Song 7" in tx() and "More..." not in tx(), 6), tx())
+        mhdr = srv("/_x?uih=/ui/more")
+        ok("UI: the nextLink request carries the inherited service context", "schema=7;api=35;tz=Europe/Oslo;ctx={\"v\":1,\"Ss\":\"YTM\"}" in mhdr, mhdr)
         srv("/_x?more=0")
         def to_root():
             for _ in range(5): ky(b"h", 0.2)
@@ -794,6 +797,7 @@ try:
         cut = len(rlog()); ky(b"f"); ky(b"news"); ky(b"\r")
         ok("UI: an empty /ui/Search answer falls back to the catalog search once", wt(lambda: "News Radio" in tx() or "Stations" in tx(), 8)
            and "/ui/Search?forService=TuneIn" in rlog()[cut:] and rlog()[cut:].count("/RadioBrowse") == 1 and "/Browse?key" not in rlog()[cut:], rlog()[cut:])
+        ok("UI: the live session never sent /ui/action", "/ui/action" not in rlog(), [u for u in rlog() if "ui/action" in u])
         code, rw = quit(); ok("UI: live session quits cleanly", code == 0 and not BAD.search(rw), (code, BAD.search(rw)))
         srv("/_x?live=0&cancel=0&searchlag=0&more=0")
 finally:

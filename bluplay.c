@@ -286,6 +286,7 @@ static int wait_fd(int fd, short ev, double deadline) {   /* 1 ready, 0 timeout,
     }
 }
 static char *qparam(const char *url, const char *key);
+static const char *ui_svc_now(void);
 static void b64(Buf *b, const unsigned char *s, size_t n) {
     static const char T[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     for (size_t i = 0; i < n; i += 3) {
@@ -311,11 +312,13 @@ static const char *ui_tz(void) {   /* the IANA zone (TZ, /etc/localtime, /etc/ti
     return tz;
 }
 /* The official app's /ui headers. Without them the player answers /ui/browseMenuGroup with a flat list of section links; with them
-   it returns the full home (filters, Library, titled shelves). x-sovi-ui-context is a UI hint ({"v":1,"Ss":service}), not a credential. */
+   it returns the full home (Library, titled shelves). x-sovi-ui-context is a UI hint ({"v":1,"Ss":service}), not a credential.
+   A /ui/ URL with no service/forService/CsearchService (nextLink, the empty /ui/Search) inherits the current level's service. */
 static void ui_headers(Buf *rq, const char *path) {
     bputs(rq, "x-sovi-ui-schema-version: 7\r\nx-sovi-schema-version: 35\r\n");
     const char *tz = ui_tz(); if (*tz) bprintf(rq, "x-sovi-tz: %s\r\n", tz);
     char *sv = qparam(path, "service"); if (!sv) sv = qparam(path, "forService"); if (!sv) sv = qparam(path, "CsearchService");
+    if (!sv || !*sv) { free(sv); const char *fb = ui_svc_now(); sv = (fb && *fb) ? xstrdup(fb) : NULL; }
     int ok = sv && *sv && strlen(sv) < 80;
     for (const char *c = sv; ok && *c; c++) if ((unsigned char)*c < 32 || *c == '"' || *c == '\\' || *c == 127) ok = 0;
     if (ok) { char js[160]; int n = snprintf(js, sizeof js, "{\"v\":1,\"Ss\":\"%s\"}", sv); bputs(rq, "x-sovi-ui-context: "); b64(rq, (const unsigned char *)js, (size_t)n); bputs(rq, "\r\n"); }
@@ -1355,6 +1358,11 @@ static int read_key(int tmo) {
 /* ---------------------------------------------------------------- UI state */
 typedef struct { char title[160]; char key[600]; Items own; Items *items; int sel; char flt[256]; int flat, reload; char q[256], sk[600]; char *ytm; int ysearch; char svc[40]; } Level;   /* q = search text; sk = searchKey; ytm = UI <screen> path (malloc); ysearch = service search; svc = service id */
 static Level stack[32]; static int nstack;
+static const char *ui_svc_now(void) {
+    for (int i = nstack - 1; i >= 0; i--) if (stack[i].svc[0]) return stack[i].svc;
+    return "";
+}
+
 static int focus, qsel;
 static Queue Q; static char qpid[32]; static int qpid_valid;
 static char msg[400]; static double msgt;
@@ -2389,9 +2397,10 @@ static char *ytm_unwrap(char *uri) {
 }
 static void ytm_emit_card(Items *out, int kind, int selected, char *text, char *text2, char *browse, char *play, char *track,
                           int in_row, const char *row_title, int *hdr_done, int *row_card) {
-    if (kind == 4 && (!play || !*play)) {   /* a selector that only browses (search: the service switch) is not a filter */
+    if (kind == 4) {   /* selectorMenu (YTM Filter chips, the search service switch) is not shown; never /ui/action */
         free(text); free(text2); free(browse); free(play); free(track); ytm_circ = 0; return;
     }
+    (void)selected;
     if (kind == 2 && in_row) ytm_shelf_n++;
     if (in_row && !*hdr_done && row_title && *row_title) {
         Item h; memset(&h, 0, sizeof h); h.type = xstrdup("hdr"); h.text = xstrdup(row_title); items_push(out, &h); *hdr_done = 1;
@@ -2402,11 +2411,7 @@ static void ytm_emit_card(Items *out, int kind, int selected, char *text, char *
         free(browse);
         browse = xstrdup("/ui/browseMenuGroup?service=YTM&menuGroupId=YTM-Favourites");
     }
-    if (kind == 4) {
-        it.type = xstrdup("filter"); it.text = xstrdup(text && *text ? text : "?");
-        if (selected) it.text2 = xstrdup("selected");
-        it.aurl = play; play = NULL;
-    } else if (kind == 1 && browse && *browse) {
+    if (kind == 1 && browse && *browse) {
         it.type = xstrdup("link");
         it.text = in_row ? ytm_indent(text) : xstrdup(text && *text ? text : "?");
         it.text2 = text2; text2 = NULL;
@@ -2721,7 +2726,7 @@ static void ytm_love(void) {
 }
 
 /* ---- library levels */
-static void level_free(Level *L) { items_free(&L->own); free(L->ytm); L->ytm = NULL; L->items = NULL; }
+static void level_free(Level *L) { items_free(&L->own); free(L->ytm); L->ytm = NULL; L->items = NULL; L->svc[0] = 0; }
 static int load(Level *L) {
     if (L->ytm) {
         Items nxt = {0};
@@ -3504,13 +3509,8 @@ static int do_key(int k) {
         Item *it = vi(L->sel);
         const char *ty = Z(it->type);
         int enter = k == '\n' || k == '\r' || k == 'l' || k == K_RIGHT;
-        if (enter && !strcmp(ty, "hdr")) { }
-        else if (enter && !strcmp(ty, "filter")) {
-            char *u = it->aurl ? xstrdup(it->aurl) : NULL; char name[80]; cpy(name, sizeof name, Z(it->text));
-            if (!u) fail("no filter action");
-            if (!u || act(u) < 0 || load(L) < 0) say("Error: %s", ERR); else say("Filter: %s", name);
-            free(u);
-        } else if (enter && (!strcmp(ty, "ytm-in") || !strcmp(ty, "ytm-login") || !strcmp(ty, "ytm-logout"))) {
+        if (enter && (!strcmp(ty, "hdr") || !strcmp(ty, "filter"))) { }   /* Filter chips are not emitted; never GET /ui/action */
+        else if (enter && (!strcmp(ty, "ytm-in") || !strcmp(ty, "ytm-login") || !strcmp(ty, "ytm-logout"))) {
             if (!strcmp(ty, "ytm-in")) { if (open_ytm("/ui/browseMenuGroup?service=YTM", "YouTube Music") < 0) say("Error: %s", ERR); }
             else {
                 int want = !strcmp(ty, "ytm-login"), r = ytm_login_ui(want);
