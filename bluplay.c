@@ -12,7 +12,7 @@
  * SPDX-License-Identifier: MIT
  */
 #define _GNU_SOURCE
-#define BLUPLAY_VERSION "0.4.0"
+#define BLUPLAY_VERSION "0.5.0"
 #include <stdio.h>
 #include <ctype.h>
 #include <limits.h>
