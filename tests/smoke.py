@@ -5,7 +5,7 @@ usage: tests/smoke.py [BINARY]        (default ./bluplay; run from the repo root
 needs: python3 and the 'pyte' terminal emulator module (pip install pyte) for the UI part;
        without pyte only the command-line checks run.
 """
-import os, sys, re, pty, time, fcntl, termios, struct, select, signal, socket, subprocess, tempfile, urllib.request, urllib.parse, shutil, html
+import os, sys, re, pty, time, fcntl, termios, struct, select, signal, socket, subprocess, tempfile, threading, urllib.request, urllib.parse, shutil, html
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 BIN = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else "./bluplay")
@@ -72,6 +72,33 @@ try:
     rc, out, err = run(["--discover"], BLUPLAY_MDNS_ADDR="127.0.0.1:%d" % MPORT, BLUPLAY_LSDP_ADDR="127.0.0.1:%d" % LPORT)
     ok("--discover merges mDNS and LSDP without a duplicate Living Room", rc == 0 and out.count("Living Room") == 1 and "Kitchen" in out and "Attic" in out, (rc, out, err))
     rc, out, err = run(["--status", "--host", HOSTARG]); ok("--status --host", rc == 0 and "state=play" in out and "file=/mnt/music/" in out, (rc, out, err))
+    def one_shot(resp):
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM); s.bind(("127.0.0.1", 0)); s.listen(1)
+        port = s.getsockname()[1]
+        def serve():
+            s.settimeout(8)
+            try: c, _ = s.accept()
+            except OSError: return
+            c.settimeout(8)
+            try:
+                data = b""
+                while b"\r\n\r\n" not in data and len(data) < 65536:
+                    bch = c.recv(4096)
+                    if not bch: break
+                    data += bch
+                c.sendall(resp)
+            finally:
+                c.close()
+        th = threading.Thread(target=serve, daemon=True); th.start()
+        r, o, e = run(["--status", "--host", "127.0.0.1:%d" % port, "--no-discover"], timeout=15)
+        th.join(3); s.close(); return r, o, e
+    empty = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\n"
+    rc, out, err = one_shot(empty)
+    ok("empty chunked /Status is an empty string, not a crash", rc == 0 and "player=127.0.0.1:" in out and "state= " in out and not BAD.search((out + "\n" + err).encode()), (rc, out, err))
+    xml = b'<?xml version="1.0"?><status etag="e"><state>pause</state><title1>Chunked</title1><volume>3</volume><db>-1</db><secs>4</secs><totlen>9</totlen><song>0</song><pid>7</pid></status>'
+    chunk = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n%x\r\n%s\r\n0\r\n\r\n" % (len(xml), xml)
+    rc, out, err = one_shot(chunk)
+    ok("chunked /Status with a body still parses", rc == 0 and "state=pause" in out and "title=Chunked" in out and "song=0" in out and not BAD.search(err.encode()), (rc, out, err))
     rc, out, err = run(["--status", "-H", "127.0.0.1", "-p", str(PORT)]); ok("--status -H host -p port", rc == 0 and "state=play" in out, (rc, err))
     rc, out, err = run(["--status"], BLUPLAY_HOST="127.0.0.1", BLUPLAY_PORT=str(PORT)); ok("env BLUPLAY_HOST + BLUPLAY_PORT", rc == 0 and "state=play" in out, (rc, err))
     cfgdir = os.path.join(TMP, ".config", "bluplay"); os.makedirs(cfgdir, exist_ok=True)
@@ -216,14 +243,27 @@ try:
         login_out += line
     login_url = login_out.splitlines()[0] if login_out else ""
     redir_ok = False
+    lip = ""
+    def listen_ip(port):
+        ph = "%04X" % port
+        try: lines = open("/proc/net/tcp").read().splitlines()
+        except OSError: return ""
+        for line in lines[1:]:
+            parts = line.split()
+            if len(parts) < 4: continue
+            ip, p = parts[1].split(":")
+            if p.upper() != ph or parts[3] != "0A": continue
+            return socket.inet_ntoa(int(ip, 16).to_bytes(4, sys.byteorder))
+        return ""
     if login_url.startswith("http://127.0.0.1:"):
         import http.client
         try:
             u = urllib.parse.urlparse(login_url)
+            lip = listen_ip(u.port or 0)
             conn = http.client.HTTPConnection(u.hostname, u.port or 80, timeout=3)
             conn.request("GET", u.path or "/")
             resp = conn.getresponse(); loc = resp.getheader("Location") or ""
-            redir_ok = resp.status in (301, 302, 303) and loc.endswith("/fake-google")
+            redir_ok = resp.status in (301, 302, 303) and loc.startswith("https://accounts.google.com/")
             conn.close()
         except Exception:
             redir_ok = False
@@ -235,6 +275,15 @@ try:
        and "Waiting" in login_out and "YouTube Music signed in." in (login_rest or "") and time.time() - t_login < 20
        and posted and redir_ok, (lp.returncode, login_url, login_out, login_rest, login_err, posted, redir_ok))
     ok("--ytm-login listener 302s to the Google URL from sovi://redirect", redir_ok, (login_url, redir_ok))
+    ok("--ytm-login listens on the address it prints, not every interface", lip == "127.0.0.1", lip)
+    for bad, label in (
+        ("https://evil.example/phish", "--ytm-login refuses a non-Google redirect"),
+        ("https://accounts.google.com.evil.example/phish", "--ytm-login refuses a lookalike Google host"),
+    ):
+        srv("/_x?ytm=0&oauth=" + urllib.parse.quote(bad, safe=""))
+        rc, out, err = run(["--ytm-login", "--host", HOSTARG])
+        ok(label, rc == 1 and "unexpected response" in err and out.strip() == "", (rc, out, err))
+    srv("/_x?oauth=&ytm=1")
     srv("/Add?playnow=1&file=" + urllib.parse.quote("YTM:tracks/DYrByNjvhXQ"))
     rc, out, err = run(["--status", "--host", HOSTARG])
     ok("--status shows a YTM title and AAC 256 kbps", rc == 0 and "Tatry we mgle" in out and "AAC 256 kbps" in out, (rc, out, err))
@@ -481,7 +530,7 @@ try:
             sc_raw = lambda: rw[0]
             return sc, tx, wt, ky, quit
         cache = os.path.join(TMP, ".cache", "bluplay", "albums-127.0.0.1_%d" % PORT)
-        ok("UI: album list cached on disk", os.path.exists(cache) and open(cache).read().startswith("bluplay-albums 1\n"), cache)
+        ok("UI: album list cached on disk", os.path.exists(cache) and open(cache).read().startswith("bluplay-albums 1\n") and (os.stat(cache).st_mode & 0o777) == 0o600, (cache, oct(os.stat(cache).st_mode & 0o777) if os.path.exists(cache) else None))
         s0 = nsec(); srv("/_x?resetq=3")
         sc, tx, wt, ky, quit = session()
         ok("UI: next start uses the disk cache (no section fetches)", wt(lambda: "31 albums" in tx(), 10) and nsec() == s0, (s0, nsec(), tx()))

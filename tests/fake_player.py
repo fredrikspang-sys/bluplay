@@ -72,6 +72,7 @@ def fx(name):
     t = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures", name), encoding="utf-8").read()
     return t[t.index("?>") + 2:].lstrip() if t.startswith("<?xml") else t   # /_x?extra=0|1, /_x?manage=sovi|ok
 YTM = {"on": 1, "filter": "music"}   # /_x?ytm=0|1; filter set by /ui/action?Cfilter=
+OAUTH = {"href": ""}   # /_x?oauth=URL replaces the Google sign-in redirect (empty = accounts.google.com)
 LOVED = []
 YTM_TITLES = {
     "YTM:tracks/DYrByNjvhXQ": ("Tatry we mgle", "YouTube Music", "Speed dial"),
@@ -436,6 +437,7 @@ class H(http.server.BaseHTTPRequestHandler):
             if "extra" in qs: EXTRA["on"] = 1 if g("extra") != "0" else 0
             if "manage" in qs: EXTRA["manage"] = g("manage")
             if "ytm" in qs: YTM["on"] = 1 if g("ytm") != "0" else 0
+            if "oauth" in qs: OAUTH["href"] = g("oauth") or ""
             if "loved" in qs: x = "<loved>%s</loved>" % "".join("<id>%s</id>" % escape(i) for i in LOVED)
             bump(); x = x or "<ok/>"
         elif p == "/Reindex":
@@ -634,7 +636,7 @@ class H(http.server.BaseHTTPRequestHandler):
             SHARES[:] = [x for x in SHARES if x not in gone]
             return self.redirect(302, "/sharecfg?noheader=1")
         if role == WPORT and p == "/credentials" and form.get("login") == "Login" and form.get("service") == "YTM":
-            href = "http://127.0.0.1:%d/fake-google" % WPORT
+            href = OAUTH["href"] or "https://accounts.google.com/o/oauth2/v2/auth?client_id=fake"
             loc = "sovi://redirect?href=%s&external=1" % up.quote(href, safe="")
             return self.redirect(303, loc)
         return self.reply("", 404)

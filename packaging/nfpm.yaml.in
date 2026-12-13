@@ -6,7 +6,7 @@ version: "@VER@"
 release: 1
 section: sound
 priority: optional
-maintainer: "Fredrik Spang <fredrikspang-sys@users.noreply.github.com>"
+maintainer: "fredrikspang-sys <fredrikspang-sys@users.noreply.github.com>"
 description: |
   Minimalistic terminal music player for BluOS streamers.
   Keyboard-driven TUI that talks to a BluOS player (Bluesound, NAD, ...)

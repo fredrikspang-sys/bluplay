@@ -39,7 +39,14 @@ MD5=$(md5sum "$DIST/$NAME.tar.gz" | cut -d' ' -f1)
 
 echo "== build binary"
 tar xzf "$DIST/$NAME.tar.gz" -C "$WORK"
-make -C "$WORK/$NAME" -j"$(nproc 2>/dev/null || echo 2)" CFLAGS="-O2" >/dev/null
+# Command-line CFLAGS replaces the Makefile's, so -std=gnu11 is repeated here.
+# Stack protector and FORTIFY are portable; PIE and full RELRO are Linux ld flags.
+HARDEN="-O2 -std=gnu11 -fstack-protector-strong -D_FORTIFY_SOURCE=2"
+LINK=""
+case "$(uname -s)" in
+  Linux) HARDEN="$HARDEN -fPIE"; LINK="-pie -Wl,-z,relro,-z,now,-z,noexecstack" ;;
+esac
+make -C "$WORK/$NAME" -j"$(nproc 2>/dev/null || echo 2)" CFLAGS="$HARDEN" LDFLAGS="$LINK" >/dev/null
 BIN=$WORK/$NAME/bluplay; strip "$BIN"
 "$BIN" --version >/dev/null 2>&1 || "$BIN" --help >/dev/null 2>&1 || true
 
