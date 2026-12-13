@@ -365,7 +365,7 @@ static int resp_parse(Buf *raw, int eof, Buf *body) {
             const char *nl = memchr(e, '\n', have - (size_t)(e - b));
             if (!nl) return eof ? -1 : 0;
             pos = (size_t)(nl - b) + 1;
-            if (sz == 0) return 1;
+            if (sz == 0) { if (!body->p) bcat(body, "", 0); return 1; }   /* empty body is "", not a NULL p */
             if (sz > have - pos) return eof ? -1 : 0;   /* (pos + sz could wrap) */
             if (body->n + sz > MAX_RESP) return -1;
             bcat(body, b + pos, sz); pos += sz;
@@ -1042,8 +1042,10 @@ static void alb_cache_write(const char *fp, const Items *a) {   /* best effort: 
     char dir[800], path[1200], tmp[1300]; alb_cache_path(dir, sizeof dir, 1); alb_cache_path(path, sizeof path, 0);
     if (!dir[0] || !path[0]) return;
     { char up[800]; cpy(up, sizeof up, dir); char *sl = strrchr(up, '/'); if (sl && sl != up) { *sl = 0; mkdir(up, 0700); } mkdir(dir, 0700); }
-    snprintf(tmp, sizeof tmp, "%s.%d.tmp", path, (int)getpid());
-    FILE *f = fopen(tmp, "wb"); if (!f) return;
+    snprintf(tmp, sizeof tmp, "%s.XXXXXX", path);
+    int fd = mkstemp(tmp); if (fd < 0) return;   /* 0600, not the process umask; name is not predictable */
+    if (fchmod(fd, 0600) != 0) { close(fd); unlink(tmp); return; }
+    FILE *f = fdopen(fd, "wb"); if (!f) { close(fd); unlink(tmp); return; }
     fprintf(f, "%s\n%s\n%d\n", ALB_CACHE_MAGIC, fp, a->n);
     for (int i = 0; i < a->n; i++) { const char *r = Z(a->v[i].raw); fprintf(f, "%zu %s\n", strlen(r), r); }
     if (fclose(f) != 0 || rename(tmp, path) != 0) unlink(tmp);
@@ -1073,7 +1075,7 @@ static int all_albums(int force, Items *root) {
     if (albums_ok && !force) return 0;
     browse_trunc = 0;
     Items own = {0}; const Items *r = root;
-    if (!r || !r->n) { if (browse(ROOT, &own, NULL, 0) < 0) return -1; r = &own; }
+    if (!r || !r->n) { if (browse(ROOT, &own, NULL, 0) < 0) { items_free(&own); return -1; } r = &own; }
     const char *key = NULL;
     for (int i = 0; i < r->n; i++) if (is_albums_root(&r->v[i])) { key = r->v[i].bkey; break; }
     if (!key) { items_free(&own); return fail("no Albums section found in the library"); }
@@ -1153,7 +1155,7 @@ static int add(const Item *it, int now, int depth) {   /* number of successful A
     const char *w1 = now ? "add-now" : "add-last", *w2 = now ? "addAll-now" : "addAll-last";
     if (it->ckey && *it->ckey) {
         Items menu = {0};
-        if (browse(it->ckey, &menu, NULL, 0) < 0) return -1;
+        if (browse(it->ckey, &menu, NULL, 0) < 0) { items_free(&menu); return -1; }
         for (int i = 0; i < menu.n; i++) {
             Item *m = &menu.v[i];
             if ((!strcmp(Z(m->type), w1) || !strcmp(Z(m->type), w2)) && m->aurl && *m->aurl) { int r = act(m->aurl); items_free(&menu); return r < 0 ? -1 : 1; }
@@ -1163,7 +1165,7 @@ static int add(const Item *it, int now, int depth) {   /* number of successful A
     const char *ty = Z(it->type);
     if (is_dir(it) && depth < 3 && strcmp(ty, "section") && strcmp(ty, "link") && strcmp(ty, "genre")) {
         Items subs = {0}; int n = 0;
-        if (browse(it->bkey, &subs, NULL, 0) < 0) return -1;
+        if (browse(it->bkey, &subs, NULL, 0) < 0) { items_free(&subs); return -1; }
         for (int i = 0; i < subs.n; i++) { int r = add(&subs.v[i], now && n == 0, depth + 1); if (r < 0) { items_free(&subs); return -1; } n += r; }
         items_free(&subs); return n;
     }
@@ -2192,7 +2194,14 @@ static int urldec(const char *s, char *out, size_t cap) {
     }
     out[n] = 0; return 0;
 }
-/* Location: sovi://redirect?href=<urlencoded https URL>&external=1  -> decoded href */
+/* host is dom, or a label under it (accounts.google.com). notgoogle.com does not match. */
+static int dns_host(const char *h, size_t n, const char *dom) {
+    size_t m = strlen(dom);
+    if (n == m && !strncasecmp(h, dom, n)) return 1;
+    return n > m + 1 && h[n - m - 1] == '.' && !strncasecmp(h + (n - m), dom, m);
+}
+/* Location: sovi://redirect?href=<urlencoded https URL>&external=1
+   The phone is sent here, so only https on google.com / youtube.com (and their subdomains). */
 static int sovi_google(const char *loc, char *out, size_t cap) {
     if (strncmp(loc, "sovi://redirect?", 16) != 0) return -1;
     const char *h = strstr(loc, "href="); if (!h) return -1;
@@ -2200,8 +2209,16 @@ static int sovi_google(const char *loc, char *out, size_t cap) {
     char enc[4096]; if (n == 0 || n >= sizeof enc) return -1;
     memcpy(enc, h, n); enc[n] = 0;
     if (urldec(enc, out, cap) < 0) return -1;
-    if (strncmp(out, "https://", 8) && strncmp(out, "http://", 7)) return -1;
-    for (const char *p = out; *p; p++) if (*p == '\r' || *p == '\n') return -1;
+    if (strncmp(out, "https://", 8) != 0) return -1;
+    const char *host = out + 8;
+    size_t hl = strcspn(host, "/?#");
+    if (!hl || hl > 253 || host[0] == '.' || host[0] == '-') return -1;
+    for (size_t i = 0; i < hl; i++) {
+        unsigned char c = (unsigned char)host[i];
+        if (c <= ' ' || c >= 127 || c == ':' || c == '@' || c == '\\' || c == '%') return -1;
+    }
+    if (!dns_host(host, hl, "google.com") && !dns_host(host, hl, "youtube.com")) return -1;
+    for (const char *p = out; *p; p++) if ((unsigned char)*p < 32 || (unsigned char)*p == 127) return -1;
     return 0;
 }
 static char ytm_google[4096], ytm_page[160];
@@ -2249,7 +2266,10 @@ static int ytm_listen_open(void) {
     int one = 1; setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
     set_nb(fd);
     struct sockaddr_in a; memset(&a, 0, sizeof a);
-    a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_ANY); a.sin_port = 0;
+    a.sin_family = AF_INET; a.sin_port = 0;   /* the address printed below, not every interface */
+    if (inet_pton(AF_INET, ip, &a.sin_addr) != 1 || a.sin_addr.s_addr == htonl(INADDR_ANY)) {
+        close(fd); return fail("no interface address for the sign-in page");
+    }
     if (bind(fd, (struct sockaddr *)&a, sizeof a) < 0 || listen(fd, 8) < 0) {
         int e = errno; close(fd); return fail("listen: %s", strerror(e));
     }
@@ -3107,6 +3127,15 @@ static int st_changed;
 static int need_host;     /* TUI started without a player: searching the network in the background */
 static int lib_pending;   /* library not loaded yet (player was down): load it once the player answers */
 static int was_down, just_up;
+/* 1 when a redraw is due. secs ticks every second; padding and bytes past each NUL are not part of the value. */
+static int status_changed(const Status *a, const Status *b) {
+    if (a->ok != b->ok || a->vol != b->vol || a->tot != b->tot || a->song != b->song || a->indexing != b->indexing ||
+        a->shuffle != b->shuffle || a->repeat != b->repeat || a->mute != b->mute || a->sleep != b->sleep) return 1;
+    return strcmp(a->state, b->state) || strcmp(a->title, b->title) || strcmp(a->artist, b->artist) || strcmp(a->album, b->album) ||
+        strcmp(a->db, b->db) || strcmp(a->pid, b->pid) || strcmp(a->fmt, b->fmt) || strcmp(a->fn, b->fn) || strcmp(a->url, b->url) ||
+        strcmp(a->service, b->service) || strcmp(a->format, b->format) || strcmp(a->etag, b->etag) || strcmp(a->mutedb, b->mutedb) ||
+        strcmp(a->love, b->love);
+}
 static void poller_publish(Status *st, const char *err) {
     LASTPOLL = *st; lastpoll_rx = mono();
     if (lastpoll_rx <= st_rx) return;
@@ -3116,8 +3145,7 @@ static void poller_publish(Status *st, const char *err) {
         else say("Waiting for player %s\xe2\x80\xa6 (retrying every %d s): %s", HOST, RETRY_SECS, err);
         was_down = 1;
     }
-    old.secs = S.secs;
-    if (memcmp(&old, &S, sizeof old)) st_changed = 1;
+    if (status_changed(&old, &S)) st_changed = 1;
 }
 static void poller_fail(const char *m) {
     if (P.fd >= 0) close(P.fd);
@@ -3729,7 +3757,9 @@ static void file_meta(const char *path, Meta *m) {
 }
 
 #define MAX_TMP 520
+#define FASTSTART_MAX (1ull << 30)   /* bytes of moov-first copies under TMPDIR; past this the original file is served */
 static char *TMPDIRS[MAX_TMP]; static int nTMP;
+static unsigned long long tmp_bytes;
 static void rm_tmp(const char *dir) {
     DIR *d = opendir(dir);
     if (d) { struct dirent *e; while ((e = readdir(d))) { if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue; char p[1400]; snprintf(p, sizeof p, "%s/%s", dir, e->d_name); unlink(p); } closedir(d); }
@@ -3765,6 +3795,7 @@ static char *faststart(const char *path) {
     Atom top[1024]; int n = mp4_top(f, size, top, 1024), mo = -1, md = -1;
     for (int i = 0; i < n; i++) { if (mo < 0 && !memcmp(top[i].t, "moov", 4)) mo = i; if (md < 0 && !memcmp(top[i].t, "mdat", 4)) md = i; }
     if (mo < 0 || md < 0 || top[mo].s < top[md].s || top[mo].e - top[mo].s > (256u << 20)) goto out;
+    if (size > FASTSTART_MAX || tmp_bytes > FASTSTART_MAX - size) goto out;   /* do not fill TMPDIR on a large library */
     size_t len = top[mo].e - top[mo].s; d = xrealloc(NULL, len + 1);
     fseeko(f, top[mo].s, SEEK_SET); if (fread(d, 1, len, f) != len) goto out;
     { Atom t; unsigned long long ds;
@@ -3792,6 +3823,7 @@ out:
     fclose(f); free(d);
     if (!res && tmp) { rm_tmp(tmp); for (int i = 0; i < nTMP; i++) if (!strcmp(TMPDIRS[i], tmp)) { free(TMPDIRS[i]); TMPDIRS[i] = TMPDIRS[--nTMP]; break; } }
     free(tmp);
+    if (res) tmp_bytes += size;
     return res ? res : xstrdup(path);
 }
 
@@ -3817,24 +3849,24 @@ static void serve_conn(int fd) {
     Buf in = {0};
     for (;;) {
         char *he;
-        alarm(45);   /* SIGALRM (default action ends the child) => a slow/dripping client cannot hold the header open */
+        alarm(10);   /* a connection that never sends a request must not hold a fork slot */
         while (!in.p || !(he = strstr(in.p, "\r\n\r\n"))) {
             if (in.n > 16384) return;
             char tmp[2048]; ssize_t k = read(fd, tmp, sizeof tmp);
             if (k <= 0) return;
+            if (!in.n) alarm(45);   /* first byte: 45 s to finish the header, not reset by later drips */
             bcat(&in, tmp, (size_t)k);
         }
         alarm(0);
         size_t hl = (he - in.p) + 4;
         char *hdr = xstrndup(in.p, hl);
         memmove(in.p, in.p + hl, in.n - hl + 1); in.n -= hl;
-        char method[16] = "", target[2048] = "", proto[16] = "";
-        sscanf(hdr, "%15s %2047s %15s", method, target, proto);
-        char *range = NULL; int close_after = !strcmp(proto, "HTTP/1.0");
+        char method[16] = "", target[2048] = "";
+        sscanf(hdr, "%15s %2047s", method, target);
+        char *range = NULL; int close_after = 1;   /* one response per child: idle keep-alive must not fill the fork slots */
         for (char *ln = hdr; (ln = strchr(ln, '\n')) != NULL; ) {   /* (do not read past the end) */
             ln++;
             if (!strncasecmp(ln, "range:", 6)) { char *e = strpbrk(ln, "\r\n"); free(range); range = xstrndup(ln + 6, e ? (size_t)(e - ln - 6) : strlen(ln + 6)); trim(range); }
-            else if (!strncasecmp(ln, "connection:", 11)) { char *e = strpbrk(ln, "\r\n"); char *c = strcasestr(ln, "close"); if (c && (!e || c < e)) close_after = 1; }
         }
         free(hdr);
         int head = !strcmp(method, "HEAD");
@@ -3862,8 +3894,8 @@ static void serve_conn(int fd) {
                     if (g1) { a = atoll(r); b = g2 ? atoll(dash + 1) : size - 1; if (b > size - 1) b = size - 1; }
                     else { long long s = atoll(dash + 1); a = size - s > 0 ? size - s : 0; }
                     if (a >= size || a > b) {
-                        char r2[200]; snprintf(r2, sizeof r2, "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */%lld\r\nContent-Length: 0\r\n\r\n", size);
-                        close(ffd); free(range); if (send_all(fd, r2, strlen(r2)) < 0) return; continue;
+                        char r2[240]; snprintf(r2, sizeof r2, "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */%lld\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", size);
+                        close(ffd); free(range); send_all(fd, r2, strlen(r2)); return;
                     }
                     code = 206;
                 }
@@ -3873,7 +3905,7 @@ static void serve_conn(int fd) {
         char h[600];
         int hn = snprintf(h, sizeof h, "HTTP/1.1 %s\r\nContent-Type: %s\r\nAccept-Ranges: bytes\r\nContent-Length: %lld\r\n", code == 206 ? "206 Partial Content" : "200 OK", mime_of(fs), b - a + 1);
         if (code == 206) hn += snprintf(h + hn, sizeof h - hn, "Content-Range: bytes %lld-%lld/%lld\r\n", a, b, size);
-        hn += snprintf(h + hn, sizeof h - hn, "\r\n");
+        hn += snprintf(h + hn, sizeof h - hn, "Connection: close\r\n\r\n");
         if (send_all(fd, h, hn) < 0) { close(ffd); return; }
         if (!head) {
             static char buf[65536]; long long left = b - a + 1; off_t off = a;
