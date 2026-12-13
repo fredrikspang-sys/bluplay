@@ -23,7 +23,7 @@ Press `?` for keys.
 
 ## Install
 
-[GitHub releases](https://github.com/fredrikspang-sys/bluplay/releases) have x86_64 packages and `SHA256SUMS` (check with `sha256sum -c --ignore-missing SHA256SUMS`). Replace `VER` with the version, e.g. `0.5.0`.
+[GitHub releases](https://github.com/fredrikspang-sys/bluplay/releases) have x86_64 packages and `SHA256SUMS` (check with `sha256sum -c --ignore-missing SHA256SUMS`). Replace `VER` with the version, e.g. `0.5.1`.
 
 | Format | Install |
 |---|---|
